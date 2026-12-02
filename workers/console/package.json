@@ -13,6 +13,7 @@
   "dependencies": {
     "@gray/account": "0.0.0",
     "@gray/attest": "0.0.0",
+    "@gray/card-orders": "0.0.0",
     "@gray/client-apps": "0.0.0",
     "@gray/config": "0.0.0",
     "@gray/content": "0.0.0",
@@ -26,7 +27,7 @@
     "@gray/lane-wire": "0.0.0",
     "@gray/ledger-keys": "0.0.0",
     "@gray/modeltrace": "0.0.0",
-    "@gray/performance": "0.0.0",
+    "@gray/perf-metrics": "0.0.0",
     "@gray/protocol": "0.0.0",
     "@gray/relay-app-auth": "0.0.0",
     "@gray/relay-connector": "0.0.0",

@@ -1,6 +1,6 @@
-# gray-lane-verify 1.8.0 (v1.8.0-71729a67d208)
+# gray-lane-verify 1.9.0 (v1.9.0-71f1faab29e7)
 
-The source of `gray-lane-verify` 1.8.0, built from Gray's commit `71729a67d208c1a544f6b8f6f62cb30cc736ecdd`. gray-lane-verify checks one answer
+The source of `gray-lane-verify` 1.9.0, built from Gray's commit `71f1faab29e79c6511df411cf4f90c7fa448924f`. gray-lane-verify checks one answer
 from Gray's confidential entry in one command. It fetches the answer's signed receipt and checks the remote attestation
 of the confidential VM that signed it against Gray's signed release list. It then verifies the receipt under the keys
 that attestation shows. When a provider's confidential VM served the answer, it checks that VM's attestation and the
@@ -8,20 +8,20 @@ receipt the VM made, with every change Gray declared to the request and the answ
 
 gray-lane-verify is licensed under the Apache License, Version 2.0 (`LICENSE`, `NOTICE`).
 
-This tree holds exactly the 165 files that the published bundle `gray-lane-verify-1.8.0.mjs` and the image
-`ghcr.io/gray-ai-dev/gray-lane-verify:1.8.0` are built from, at the paths they have in Gray's repository, plus the files Gray
+This tree holds exactly the 167 files that the published bundle `gray-lane-verify-1.9.0.mjs` and the image
+`ghcr.io/gray-ai-dev/gray-lane-verify:1.9.0` are built from, at the paths they have in Gray's repository, plus the files Gray
 writes for each release: this README, `SOURCE.json`, `rebuild.sh`, `.gitignore`, `LICENSE` and `NOTICE`. Tests,
 documentation and Gray's other services are not included. Each release is one commit in this repository, and its
-parent is the release published before it, so `git diff <previous tag> v1.8.0-71729a67d208` shows the code that changed between
+parent is the release published before it, so `git diff <previous tag> v1.9.0-71f1faab29e7` shows the code that changed between
 the two.
 
 ## Get it
 
 | Form | Where |
 |-|-|
-| One file for Node 22 or later, no install step | `https://releases.usefallback.com/lane-verify/1.8.0/gray-lane-verify-1.8.0.mjs`, with `.sha256` and `.sigstore.json` beside it, and `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES` in the same directory |
-| Container image | `ghcr.io/gray-ai-dev/gray-lane-verify:1.8.0`, also tagged `71729a67d208`; the same three files are in `/opt/gray-lane-verify/` |
-| Source | this repository, tag `v1.8.0-71729a67d208` |
+| One file for Node 22 or later, no install step | `https://releases.gray.ai/lane-verify/1.9.0/gray-lane-verify-1.9.0.mjs` (also served at `https://releases.usefallback.com/lane-verify/1.9.0/gray-lane-verify-1.9.0.mjs`), with `.sha256` and `.sigstore.json` beside it, and `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES` in the same directory |
+| Container image | `ghcr.io/gray-ai-dev/gray-lane-verify:1.9.0`, also tagged `71f1faab29e7`; the same three files are in `/opt/gray-lane-verify/` |
+| Source | this repository, tag `v1.9.0-71f1faab29e7` |
 
 Gray signs the file and the image with its release key, the cosign public key in
 `deploy/relay/kit/keys/gray-assistant-cosign.pub`. Its SHA-256 is
@@ -30,27 +30,38 @@ repositories. Check a download before you run it:
 
 ```sh
 cosign verify-blob --key gray-assistant-cosign.pub \
-  --bundle gray-lane-verify-1.8.0.mjs.sigstore.json gray-lane-verify-1.8.0.mjs
-deploy/relay/kit/cosign.sh verify-file gray-lane-verify-1.8.0.mjs
-deploy/relay/kit/cosign.sh verify-image ghcr.io/gray-ai-dev/gray-lane-verify:1.8.0
+  --bundle gray-lane-verify-1.9.0.mjs.sigstore.json gray-lane-verify-1.9.0.mjs
+deploy/relay/kit/cosign.sh verify-file gray-lane-verify-1.9.0.mjs
+deploy/relay/kit/cosign.sh verify-image ghcr.io/gray-ai-dev/gray-lane-verify:1.9.0
 ```
 
-`cosign.sh verify-image` prints the commit the image was signed as built from: it is `71729a67d208c1a544f6b8f6f62cb30cc736ecdd`.
-`node gray-lane-verify-1.8.0.mjs --version` prints the same commit.
+`cosign.sh verify-image` prints the commit the image was signed as built from: it is `71f1faab29e79c6511df411cf4f90c7fa448924f`.
+`node gray-lane-verify-1.9.0.mjs --version` prints the same commit.
 
 ## Run it
 
 ```sh
 export GRAY_API_KEY=...   # the key that made the request; read from the environment, never printed
-node gray-lane-verify-1.8.0.mjs check <x-receipt-id> --request request.json --response response.bin
-docker run --rm -v "$PWD:/work" -e GRAY_API_KEY ghcr.io/gray-ai-dev/gray-lane-verify:1.8.0 \
+node gray-lane-verify-1.9.0.mjs check <x-receipt-id> --request request.json --response response.bin
+docker run --rm -v "$PWD:/work" -e GRAY_API_KEY ghcr.io/gray-ai-dev/gray-lane-verify:1.9.0 \
   check <x-receipt-id> --request request.json --response response.bin
 ```
 
-`--request` is the exact body you sent, and `--response` the raw bytes you received (optional). When the answer
-carried an `x-gray-lane-origin` header, pass it as `--lane-origin`. The command prints each check, a summary of what
-they covered, `VERDICT: PASS` or `VERDICT: FAIL`, and one JSON line for scripts. It exits 0 when every check passed,
-1 when one failed or the entry gave no receipt, and 2 on a usage or I/O error.
+`--request` is the exact body you sent, and `--response` the raw bytes you received (optional). By default `check` uses
+`https://api.gray.ai` and its built-in release lists at `https://releases.gray.ai/lane/`; `https://lane.usefallback.com`
+(`https://releases.usefallback.com/lane/`) stays built in for older receipts. When the answer carried an
+`x-gray-lane-origin` header (for example `https://lane-2.gray.ai` or `https://lane-2.usefallback.com`), pass it as
+`--lane-origin`; without `--origin`, `check` selects the matching built-in entry by zone. The command prints each check,
+a summary of what they covered, `VERDICT: PASS` or `VERDICT: FAIL`, and one JSON line for scripts. It exits 0 when every
+check passed, 1 when one failed or the entry gave no receipt, and 2 on a usage or I/O error.
+
+Live quote verification fetches Intel DCAP collateral over HTTPS with a 10 s per-request timeout, 1 MiB cap, and two
+retries. Pass `--pccs <https url>` (or set `GRAY_PCCS_URL`) to use another PCCS, and `--collateral-cache <dir>` (or
+`GRAY_COLLATERAL_CACHE`) to cache verified collateral on disk until its earliest signed `nextUpdate`. From 1.9.0, when
+Intel PCS/PCCS collateral cannot be reached and every non-collateral check passes, `attest`, `receipt` and `check` print
+`VERDICT: UNVERIFIED` and exit 6 (machine JSON carries `ok: false` and `collateral_unreachable: true`). Any
+non-collateral failure still prints `VERDICT: FAIL` and exits 1. Precedence is FAIL (1), UNVERIFIED (6), PARTIAL (5),
+EXPIRED (4), VALID, NOT END TO END (3), PASS (0).
 
 The entry keeps a receipt, with the records of each attempt a provider's VM served
 (`/v1/aci/receipts/<id>/peers/<n>`), for the time the receipt's signed `retention_seconds` names: 30 days on an entry
@@ -84,7 +95,7 @@ beside it (`release-list.freshness.json`, renewed every half hour) vouches for i
 To name the stack list yourself, pass `--allow-stack <file or URL>`: the command then reads the document beside it.
 Pass `--allow-stack-freshness <file or URL>` when the document is not beside the list under that name. Versions before
 1.2.1 read it only when that flag names it, so with them a stack list older than a day fails as `list_stale` without
-`--allow-stack-freshness https://releases.usefallback.com/lane/stack/release-list.freshness.json`.
+`--allow-stack-freshness https://releases.gray.ai/lane/stack/release-list.freshness.json`.
 
 A request sent to Gray's API address (`https://api.usefallback.com`) instead of the entry reaches the confidential VM
 through Gray's API, where the client's TLS ends at Cloudflare. Its receipt says so (`api_version` `aci/1+gray-api` and
@@ -141,7 +152,7 @@ before 1.5.0 fail these receipts.
 | the command line, the receipt fetch (`503 receipt_pending` and `Retry-After`, `x-gray-lane-origin`), the verdict and exit code | `workers/packages/lane-verify/src/node/cli.ts`, `workers/packages/lane-verify/src/lane-origin.ts` |
 | Gray's entry: its origin, where its release lists are published, the release and freshness keys built in | `workers/packages/lane-verify/src/node/entries.ts` |
 | the signed release list and its freshness document | `workers/packages/lane-verify/src/release-list.ts`, `workers/packages/lane-verify/src/release-freshness.ts` |
-| remote attestation: the Intel TDX quote (DCAP, collateral from Intel PCS), the boot's event log, the compose and OS image against the list, the TLS key of the connection | `workers/packages/lane-verify/src/attestation.ts`, `workers/packages/lane-verify/src/dcap.ts`, `workers/packages/lane-verify/src/node/dcap.ts`, `workers/packages/lane-verify/src/dstack.ts` |
+| remote attestation: the Intel TDX quote (DCAP, bounded HTTPS collateral fetch and optional disk cache), the boot's event log, the compose and OS image against the list, the TLS key of the connection | `workers/packages/lane-verify/src/attestation.ts`, `workers/packages/lane-verify/src/dcap.ts`, `workers/packages/lane-verify/src/node/dcap.ts`, `workers/packages/lane-verify/src/node/collateral.ts`, `workers/packages/lane-verify/src/dstack.ts` |
 | the receipt: its signature under the attested keyset, the request and answer hashes, Gray's declared changes | `workers/packages/lane-verify/src/receipt.ts`, `workers/packages/attest/src/`, `workers/packages/lane/src/` |
 | a translated request: the replay of the translation the entry ran | `workers/packages/lane/src/translation.ts`, `workers/packages/protocol/src/translate/` |
 | a request of a standard API, JSON or a form: the replay of Gray's declared changes | `workers/packages/lane/src/api-changes.ts`, `workers/packages/lane/src/form.ts`, `workers/packages/lane/src/policy.ts` |
@@ -150,7 +161,7 @@ before 1.5.0 fail these receipts.
 
 ## What to review
 
-> Review this tree (and `git diff <the tag you run now> v1.8.0-71729a67d208`) for any way gray-lane-verify could print
+> Review this tree (and `git diff <the tag you run now> v1.9.0-71f1faab29e7`) for any way gray-lane-verify could print
 > `VERDICT: PASS` or exit 0 for an answer whose receipt, attestation or release list does not check out, or for one
 > whose receipt says it arrived through Gray's API (`aci/1+gray-api`), or could send
 > the API key anywhere other than the entry origin the user named or a replica that origin's answer named. Trace:
@@ -160,7 +171,7 @@ before 1.5.0 fail these receipts.
 > built into `workers/packages/lane-verify/src/node/entries.ts`, which decide which release lists are accepted.
 > Report each place the key is logged, stored or sent elsewhere, and each path to a pass that skips a check.
 
-The tool writes nothing to disk. It prints check lines and hashes, never request or answer content and never the key.
+By default the tool writes nothing to disk (when `--collateral-cache` or `GRAY_COLLATERAL_CACHE` is set, it writes verified DCAP collateral there with mode 0600 after verification passes). It prints check lines and hashes, never request or answer content and never the key.
 
 ## Rebuild
 
@@ -168,7 +179,7 @@ The tool writes nothing to disk. It prints check lines and hashes, never request
 for the other) with the build commands of `deploy/lane-verify/release.sh`. It prints `rebuild.sh: bundle sha256:…`,
 which must equal the published `.sha256`, `rebuild.sh: notices sha256:…`, the published `THIRD_PARTY_NOTICES`', and
 `rebuild.sh: manifest sha256:…`, which must equal the published image's
-manifest for the same platform: `docker buildx imagetools inspect --raw ghcr.io/gray-ai-dev/gray-lane-verify:1.8.0` lists one
+manifest for the same platform: `docker buildx imagetools inspect --raw ghcr.io/gray-ai-dev/gray-lane-verify:1.9.0` lists one
 manifest per platform. Gray rebuilds this way from this tree before it publishes a tag, and does not publish when
 any of them differs.
 

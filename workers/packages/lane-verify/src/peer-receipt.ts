@@ -61,7 +61,7 @@ import {
 import { isLaneProtocol, rewriteRuleFor, ruleAllowsValue, textPolicyOf } from "@gray/lane";
 import { replayForwarded } from "@gray/lane/receipt";
 import { get, isObject, parseStrict, type Json } from "@gray/json";
-import type { QuoteVerifier } from "./attestation.ts";
+import { readUnverifiedBootClaims, type QuoteVerifier } from "./attestation.ts";
 import { verifyPeerAttestation, type PeerReleaseList } from "./peer.ts";
 import {
   checkContinuationExpandedEvent,
@@ -341,6 +341,11 @@ export interface PeerReceiptsVerification {
    * `withPeerTie` passes the outer receipt's `served_attempt` on it.
    */
   readonly tied: string | null;
+  /**
+   * True only when at least one peer attestation failed because Intel PCS/PCCS collateral was unreachable
+   * AND zero non-collateral peer checks failed.
+   */
+  readonly collateralUnreachable: boolean;
 }
 
 /** Check every peer attempt of a verified outer receipt against the entry's answers (the module's comment). */
@@ -350,7 +355,7 @@ export async function verifyPeerReceipts(options: VerifyPeerReceiptsOptions): Pr
   const attempts = outerPeerAttempts(options.outer);
   if (attempts.length === 0) {
     checks.push(skip("peers", "the receipt names no peer attempt: no stack VM served any part of the request"));
-    return { ok: true, checks, peers, expired: [], tied: null };
+    return { ok: true, checks, peers, expired: [], tied: null, collateralUnreachable: false };
   }
   const outerEvents = get(options.outer, "event_log");
   const outerExpandedEvents = Array.isArray(outerEvents) ? findEvents(outerEvents as readonly Json[], EVENT_REQUEST_CONTINUATION_EXPANDED) : [];
@@ -366,6 +371,8 @@ export async function verifyPeerReceipts(options: VerifyPeerReceiptsOptions): Pr
   const lastOf = new Map<bigint, OuterPeerAttempt>();
   for (const attempt of attempts) lastOf.set(attempt.n, attempt);
   const expiredNumbers: string[] = [];
+  let peerCollateralUnreachable = false;
+  let peerNonCollateralFailed = false;
   for (const [index, attempt] of attempts.entries()) {
     const id = `peer:${attempt.n}`;
     if (lastOf.get(attempt.n) !== attempt) {
@@ -373,6 +380,7 @@ export async function verifyPeerReceipts(options: VerifyPeerReceiptsOptions): Pr
       if (reachedNothing(attempt) || (attempt.code !== null && PEER_REFUSED_BEFORE_FRAMES.has(attempt.code))) {
         checks.push(skip(`${id}:origin:${index + 1}`, `not checked: this try sent nothing a stack VM recorded (${String(attempt.code)}); the next origin was tried`));
       } else {
+        peerNonCollateralFailed = true;
         checks.push(fail(`${id}:origin:${index + 1}`, "an earlier try of this attempt number reached a stack VM, and only the last try's records are served"));
       }
       continue;
@@ -393,14 +401,26 @@ export async function verifyPeerReceipts(options: VerifyPeerReceiptsOptions): Pr
         checks.push(expired(`${id}:fetch`, `${answer.error} at ${options.nowSecs}, after ${lastKept}, the last second the entry may hold this receipt's records `
           + `(served_at + ${LONGEST_REQUEST_SECONDS} s for the longest request + ${kept} + ${RECEIPT_CLOCK_MARGIN_SECONDS} s for clock difference): not checked`));
       } else {
+        peerNonCollateralFailed = true;
         checks.push(fail(`${id}:fetch`, `the entry served no record of this attempt${answer === undefined ? "" : `: ${answer.error}`}`));
       }
       peers.push(emptySummary(attempt.n));
       continue;
     }
-    peers.push(await checkPeer(attempt, answer, options, checks, outerExpanded));
+    const checked = await checkPeer(attempt, answer, options, checks, outerExpanded);
+    peers.push(checked.summary);
+    if (checked.collateralUnreachable) peerCollateralUnreachable = true;
+    else if (checked.failed) peerNonCollateralFailed = true;
   }
-  return { ok: checks.every((check) => check.status === "pass" || check.status === "skip"), checks, peers, expired: expiredNumbers, tied: tiesServedAttempt(options.outer, checks) };
+  const outerExpandedFailed = checks.some((check) => check.id === "continuation_expanded" && check.status === "fail");
+  return {
+    ok: checks.every((check) => check.status === "pass" || check.status === "skip"),
+    checks,
+    peers,
+    expired: expiredNumbers,
+    tied: tiesServedAttempt(options.outer, checks),
+    collateralUnreachable: peerCollateralUnreachable && !peerNonCollateralFailed && !outerExpandedFailed,
+  };
 }
 
 /**
@@ -437,18 +457,25 @@ export function withPeerTie(outerChecks: readonly ReceiptCheck[], peers: PeerRec
     : check));
 }
 
+interface CheckedPeer {
+  readonly summary: PeerReceiptSummary;
+  readonly failed: boolean;
+  readonly collateralUnreachable: boolean;
+}
+
 async function checkPeer(
   attempt: OuterPeerAttempt,
   answer: PeerAnswer,
   options: VerifyPeerReceiptsOptions,
   checks: ReceiptCheck[],
   outerExpanded: ReceiptContinuationExpanded | null,
-): Promise<PeerReceiptSummary> {
+): Promise<CheckedPeer> {
   const id = `peer:${attempt.n}`;
+  const peerStart = checks.length;
   const summary = { ...emptySummary(attempt.n), host: answer.attestation.host, relay_id: answer.attestation.relay_id } as { -readonly [K in keyof PeerReceiptSummary]: PeerReceiptSummary[K] };
   if (answer.n !== attempt.n) {
     checks.push(fail(`${id}:answer`, `the entry answered for attempt ${answer.n}`));
-    return summary;
+    return { summary, failed: true, collateralUnreachable: false };
   }
 
   // 1. The attestation, as the entry checked it before it sent (section 4.3).
@@ -469,31 +496,78 @@ async function checkPeer(
   });
   const v = verified.verification;
   const facts = v?.stackBoot?.ok === true && v.stackBoot.facts?.phase === "sealed" ? v.stackBoot.facts : null;
+  let relayImage: string | null = null;
+  let attestationOnlyCollateral = false;
   if (!verified.ok || v === null || v.keysetDigest === null || v.composeHash === null || v.osImageHash === null || facts === null) {
-    const failed = verified.checks.filter((check) => check.status === "fail");
-    if (failed.length === 0) checks.push(fail(`${id}:attestation`, "the stack VM's report did not verify"));
-    for (const check of failed) checks.push(fail(`${id}:attestation:${check.id}`, check.detail));
-    checks.push(skip(`${id}:inner_receipt`, "not checked: the stack VM's attestation did not verify"));
-    return summary;
-  }
-  const relayImage = facts.image.image;
-  summary.relay_image = relayImage;
-  summary.keyset_digest = v.keysetDigest;
-  summary.compose_hash = v.composeHash;
-  const listLine = verified.checks.find((check) => check.id === "release_list")?.detail ?? "";
-  checks.push(pass(`${id}:attestation`, `stack VM ${served.host === "" ? "over its session" : served.host}: keyset ${v.keysetDigest}, stack release ${v.composeHash}, OS image ${v.osImageHash}; ${listLine}`));
-  checks.push(pass(`${id}:relay`, `deployment ${facts.identity.relayId} runs ${relayImage} (signed by the deployment key)`));
+    const failedChecks = verified.checks.filter((check) => check.status === "fail");
+    attestationOnlyCollateral =
+      v !== null &&
+      v.collateralUnreachable &&
+      v.keysetDigest !== null &&
+      failedChecks.length > 0 &&
+      failedChecks.every((check) => check.id === "quote");
+    if (failedChecks.length === 0) checks.push(fail(`${id}:attestation`, "the stack VM's report did not verify"));
+    for (const check of failedChecks) checks.push(fail(`${id}:attestation:${check.id}`, check.detail));
+    if (!attestationOnlyCollateral) {
+      checks.push(skip(`${id}:inner_receipt`, "not checked: the stack VM's attestation did not verify"));
+      return { summary, failed: true, collateralUnreachable: false };
+    }
+    const unverifiedKeysetDigest = v!.keysetDigest as string;
+    summary.keyset_digest = unverifiedKeysetDigest;
 
-  // 2. The commitment opens to this boot and the outer receipt's inner digest.
-  const commitment = peerCommitment({
-    keysetDigest: v.keysetDigest,
-    composeHash: v.composeHash,
-    osImageHash: v.osImageHash,
-    relayImage,
-    innerReceiptSha256: attempt.inner?.receipt_sha256 ?? null,
-  });
-  if (commitment === attempt.peer) checks.push(pass(`${id}:commitment`, `the outer receipt's peer ${attempt.peer} is this stack VM's boot${attempt.inner === null ? "" : " and its inner receipt digest"}`));
-  else checks.push(fail(`${id}:commitment`, `the outer receipt's peer is ${attempt.peer}; this attestation${attempt.inner === null ? "" : " and the inner digest"} commit to ${commitment}`));
+    // 2 (unverified): check the outer commitment and extract candidate relayImage from unverified
+    // boot claims solely so a definite commitment mismatch or rogue inner relay_image fails closed
+    // (FAIL beats UNVERIFIED). Never emit pass or populate verified summary fields.
+    const unverified = await readUnverifiedBootClaims(served.report);
+    const candidateFacts = unverified?.stackBoot.ok === true && unverified.stackBoot.facts?.phase === "sealed" ? unverified.stackBoot.facts : null;
+    if (unverified === null || unverified.osImageHash === null || candidateFacts === null) {
+      checks.push(fail(`${id}:commitment`, "cannot verify outer receipt's peer commitment: the unverified attestation carries incomplete boot claims"));
+    } else {
+      relayImage = candidateFacts.image.image;
+      const commitment = peerCommitment({
+        keysetDigest: unverifiedKeysetDigest,
+        composeHash: unverified.composeHash,
+        osImageHash: unverified.osImageHash,
+        relayImage,
+        innerReceiptSha256: attempt.inner?.receipt_sha256 ?? null,
+      });
+      if (commitment === attempt.peer) {
+        checks.push(skip(`${id}:commitment`, "not quote-bound: Intel DCAP collateral was unreachable"));
+      } else {
+        checks.push(fail(`${id}:commitment`, `the outer receipt's peer is ${attempt.peer}; this attestation${attempt.inner === null ? "" : " and the inner digest"} commit to ${commitment}`));
+      }
+    }
+  } else {
+    relayImage = facts.image.image;
+    summary.relay_image = relayImage;
+    summary.keyset_digest = v.keysetDigest;
+    summary.compose_hash = v.composeHash;
+    const listLine = verified.checks.find((check) => check.id === "release_list")?.detail ?? "";
+    checks.push(pass(`${id}:attestation`, `stack VM ${served.host === "" ? "over its session" : served.host}: keyset ${v.keysetDigest}, stack release ${v.composeHash}, OS image ${v.osImageHash}; ${listLine}`));
+    checks.push(pass(`${id}:relay`, `deployment ${facts.identity.relayId} runs ${relayImage} (signed by the deployment key)`));
+
+    // 2. The commitment opens to this boot and the outer receipt's inner digest.
+    const commitment = peerCommitment({
+      keysetDigest: v.keysetDigest,
+      composeHash: v.composeHash,
+      osImageHash: v.osImageHash,
+      relayImage,
+      innerReceiptSha256: attempt.inner?.receipt_sha256 ?? null,
+    });
+    if (commitment === attempt.peer) checks.push(pass(`${id}:commitment`, `the outer receipt's peer ${attempt.peer} is this stack VM's boot${attempt.inner === null ? "" : " and its inner receipt digest"}`));
+    else checks.push(fail(`${id}:commitment`, `the outer receipt's peer is ${attempt.peer}; this attestation${attempt.inner === null ? "" : " and the inner digest"} commit to ${commitment}`));
+  }
+
+  const finish = (): CheckedPeer => {
+    const nonCollateralFailed = checks
+      .slice(peerStart)
+      .some((check) => check.status === "fail" && check.id !== `${id}:attestation:quote`);
+    if (attestationOnlyCollateral) {
+      return { summary, failed: true, collateralUnreachable: !nonCollateralFailed };
+    }
+    return { summary, failed: nonCollateralFailed, collateralUnreachable: false };
+  };
+  const keysetDigest = v!.keysetDigest as string;
 
   // 3. Presence and digest of the inner receipt.
   const receipt = answer.receipt;
@@ -501,11 +575,11 @@ async function checkPeer(
     const why = missingReason(attempt);
     if (why === null) checks.push(fail(`${id}:inner_receipt`, "no inner receipt: the stack VM's record of what it did with the request (and what the deployment changed) is missing"));
     else checks.push(skip(`${id}:inner_receipt`, `none: ${why}`));
-    return summary;
+    return finish();
   }
   if (!isJcsValue(receipt)) {
     checks.push(fail(`${id}:inner_receipt`, "the inner receipt is not an ACI canonicalizable JSON document"));
-    return summary;
+    return finish();
   }
   const digest = sha256BareHex(jcsBytes(receipt));
   const receiptId = get(receipt, "receipt_id");
@@ -533,7 +607,7 @@ async function checkPeer(
         const parsed = requestModifiedSchema.safeParse(rawOp);
         if (!parsed.success) {
           checks.push(fail(`${id}:entry_rewrite`, `malformed peer.forwarded.modified op: ${parsed.error.issues.map((i) => i.message).join("; ")}`));
-          return summary;
+          return finish();
         }
         parsedOps.push(parsed.data as RequestModifiedEvent);
       }
@@ -546,13 +620,13 @@ async function checkPeer(
       });
       if (disallowed.length > 0) {
         checks.push(fail(`${id}:entry_rewrite`, `the entry's declared op(s) on the expanded hop body (${opsLabel}) are not allowed by ${policy.id}`));
-        return summary;
+        return finish();
       }
       if (options.expandedBody !== undefined) {
         const replayed = replayForwarded(options.expandedBody, "open_ai_responses", parsedOps, [], policy);
         if (replayed === null) {
           checks.push(fail(`${id}:entry_rewrite`, `the entry's declared op(s) on the expanded hop body (${opsLabel}) do not replay on the expanded body`));
-          return summary;
+          return finish();
         }
         expandedHopBody = replayed;
         checks.push(pass(`${id}:entry_rewrite`, `the entry sent the zero-retention expanded body with ${opsLabel}: ${bodyHash(replayed)}`));
@@ -574,7 +648,7 @@ async function checkPeer(
     const ops = attempt.modified.map((op) => `${String(get(op, "op"))} ${String(get(op, "path"))}`).join(", ");
     if (replayed === null) {
       checks.push(fail(`${id}:entry_rewrite`, `the entry's declared op(s) on the hop's body (${ops}) do not replay on the received body under the published rewrite policy`));
-      return summary;
+      return finish();
     }
     checks.push(pass(`${id}:entry_rewrite`, `the entry sent the received body with ${ops}: ${bodyHash(replayed)}`));
     hopBody = replayed;
@@ -584,9 +658,9 @@ async function checkPeer(
   // customer's response bytes for the attempt that served the answer).
   const keysetValue = reportKeysetValue(served.report);
   const sealed = keysetValue === undefined ? null : adoptKeyset(keysetValue);
-  if (sealed === null || sealed.digest !== v.keysetDigest) {
+  if (sealed === null || sealed.digest !== keysetDigest) {
     checks.push(fail(`${id}:inner_keyset`, "the stack VM's report carries no keyset that hashes to its verified digest"));
-    return summary;
+    return finish();
   }
   const outerEvents = get(options.outer, "event_log") as readonly Json[];
   const outerReturned = findEvent(outerEvents, EVENT_RESPONSE_RETURNED);
@@ -598,8 +672,8 @@ async function checkPeer(
     receivedBody: outerExpanded !== null && expandedHopBody !== undefined ? expandedHopBody : hopBody,
     templates: options.templates,
     keyset: sealed,
-    expectedKeysetDigest: v.keysetDigest,
-    expectedRelayImage: relayImage,
+    expectedKeysetDigest: keysetDigest,
+    ...(relayImage === null ? {} : { expectedRelayImage: relayImage }),
     ...(outerExpanded === null
       ? {}
       : {
@@ -620,7 +694,7 @@ async function checkPeer(
   for (const check of inner.checks) if (check.id !== "response_stack_digest") checks.push({ ...check, id: `${id}:${check.id}` });
   summary.stack = inner.stack;
   const document = inner.receiptId === null ? null : receipt;
-  if (document === null || !inner.ok) return summary;
+  if (document === null || !inner.ok) return finish();
 
   // 5. peer.entry names this outer receipt.
   const events = get(document, "event_log") as readonly Json[];
@@ -704,7 +778,7 @@ async function checkPeer(
   } else {
     checks.push(skip(`${id}:response_returned`, "not compared: this attempt did not serve the answer"));
   }
-  return summary;
+  return finish();
 }
 
 /** Why an attempt may have no inner receipt, or null when the stack VM must have made one. */
