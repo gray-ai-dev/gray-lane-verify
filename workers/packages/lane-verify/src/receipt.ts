@@ -71,23 +71,30 @@
  * the replay of @gray/lane `replayTranslated`, the code the gateway runs: the `request.modified` ops before the event
  * (gray-lane-rewrites-v1, on the customer's body in its API), the translation the event names, then the ops after it
  * (declared in that translation's own policy, on the translated body). The event names its translation by id
- * (`declared_in`): `gray-lane-translation-v2`, the one the entry signs, or `gray-lane-translation-v1`, the one earlier
- * entries signed, replayed with its frozen code. A receipt is replayed under the translation it names and no other.
+ * (`declared_in`): `gray-lane-translation-v2` (signed by default for requests without Responses `client_metadata`),
+ * `gray-lane-translation-v3` (signed only for Responses requests carrying top-level `client_metadata`), or
+ * `gray-lane-translation-v1` (signed by earlier entries), each replayed with its own frozen rules. A receipt is
+ * replayed under the translation it names and no other.
  * The forwarded hash must be that replay's, the event's `from` the
  * API the receipt's endpoint names, its `dropped` the replay's names plus at most the client headers the receipt cannot
  * show (`HEADER_DROPPED`), and every `upstream.verified` must name a provider's own API (`provider_api_not_tee`): Gray
  * translates for endpoint routes only. The answer's translation back is not replayed; `response.returned` hashes the
  * bytes the customer got, as on every endpoint route's receipt.
  */
-import { get, isObject, parseSerdeBytes, type Json } from "@gray/json";
+import { get, isObject, parsePlain, parseSerde, parseSerdeBytes, type Json, type JsonObject } from "@gray/json";
 import {
+  ACI_API_VERSION,
+  ALGO_ED25519,
   EVENT_ATTEMPT_REFUSED,
   EVENT_ATTEMPT_STARTED,
   EVENT_RELAY_POLICY_APPLIED,
   EVENT_RELAY_POLICY_REFUSED,
   EVENT_RELAY_STACK_APPENDED,
+  EVENT_RELAY_STACK_APPENDED_TEXTS,
   EVENT_RELAY_STACK_CHANGED,
+  EVENT_RELAY_STACK_CHANGES_OVERFLOW,
   EVENT_RELAY_STACK_FEED_INCOMPLETE,
+  EVENT_RELAY_STACK_MODEL,
   EVENT_REQUEST_CONTINUATION_EXPANDED,
   EVENT_REQUEST_FORWARDED,
   EVENT_REQUEST_MODIFIED,
@@ -96,30 +103,47 @@ import {
   EVENT_RESPONSE_RETURNED,
   EVENT_UPSTREAM_RESPONSE,
   EVENT_UPSTREAM_VERIFIED,
-  isFormOp,
+  KNOWN_EVENT_TYPES,
+  RECEIPT_API_VERSION_GRAY_API,
+  RECEIPT_ARRIVAL_GRAY_API,
+  RELAY_POLICY_REASON_CODES,
+  STACK_CHECK_REFUSAL_CODES,
+  STACK_DIAL_REFUSAL_CODES,
+  STACK_TLS_HELLOS,
+  TRANSLATION_POLICIES,
   StackEventsChain,
   adoptKeyset,
   bodyHash,
+  checkEventLog,
+  ed25519VerifyHex,
   eventType,
   findEvent,
-  STACK_TLS_HELLOS,
   findEvents,
   isDigestField,
+  isFormOp,
   isJcsValue,
   isStackEventLog,
-  parseReceiptText,
-  RECEIPT_ARRIVAL_GRAY_API,
+  lowerHexBytes,
+  receiptSigningInput,
   relayPolicyAppliedSchema,
   relayStackAppendedSchema,
+  relayStackAppendedTextsSchema,
   relayStackChangedSchema,
+  relayStackChangesOverflowSchema,
+  relayStackModelSchema,
   requestContinuationExpandedSchema,
   requestModifiedSchema,
   requestTranslatedSchema,
   sealKeyset,
+  sha256BareHex,
+  utf8Bytes,
   verifyReceipt,
   type ReceiptDocument,
   type RelayAppend,
+  type RelayAppendedText,
   type RelayStackChanges,
+  type RelayStackChangesOverflow,
+  type RelayStackModel,
   type RequestModifiedEvent,
   type SealedKeyset,
   type StackTlsHello,
@@ -158,6 +182,7 @@ import {
 } from "@gray/lane/receipt";
 import { applyRelayChanges } from "./relay-patch.ts";
 import { isWholeJsonBody, readStreamEnd } from "./response-end.ts";
+import { PACKAGE_VERSION } from "./version.ts";
 
 /** A registered template's text, looked up by the id the receipt names. */
 export interface TemplateText {
@@ -168,11 +193,12 @@ export interface TemplateText {
 /**
  * `expired`: only `verifyPeerReceipts`'s `peer:<n>:fetch`, for a record the entry no longer holds because the outer
  * receipt is past the entry's retention (`PEER_RECORD_RETENTION_BOUND_SECONDS`). Not a pass, and not a failed check.
- * `partial`: only `response_events_sha256` or `response_body_sha256` of a receipt whose answer the client left
- * (`served_as: client_left`), for response bytes shorter than what the entry queued (`PartialResponse`). Not a pass,
- * and not a failed check.
+ * `partial`: a partial answer (`client_left`), truncated provider edits without an overflow commitment, or a missing
+ * mandatory transparency check on a release carrying `receipt_events: ["relay_stack_v2"]`. Not a pass, and not a failed check.
+ * `unsupported`: a genuinely signed receipt that uses a receipt version, translation policy, refusal code, or event
+ * kind this verifier does not know. Not a pass, and not a failed check; any cryptographic or content failure beats it.
  */
-export type ReceiptCheckStatus = "pass" | "fail" | "skip" | "expired" | "partial";
+export type ReceiptCheckStatus = "pass" | "fail" | "skip" | "expired" | "partial" | "unsupported";
 
 export interface ReceiptCheck {
   readonly id: string;
@@ -223,6 +249,14 @@ export interface VerifyResponseReceiptOptions {
     readonly expandedBodySha256: string;
     readonly modified?: readonly RequestModifiedEvent[];
   };
+  /**
+   * 1.10.0: enforce stack receipt transparency checks based on the attested release's explicit
+   * `receipt_events: ["relay_stack_v2"]` marker (`releaseRequiresStackTransparency`). When true, an
+   * overflowed `relay_stack.changed` without `relay_stack.changes_overflow` or a forwarded attempt
+   * missing `relay_stack.model` or required template text produces a `partial` verdict (exit 5) with
+   * `partialReason` instead of a silent skip.
+   */
+  readonly requireStackTransparency?: boolean;
 }
 
 /** What a `request.continuation_expanded` event records for a zero-retention continuation turn. */
@@ -245,20 +279,32 @@ export const CLIENT_CONNECTION_CHECK = "client_connection";
 
 /**
  * `pass`: every check passed. `not_end_to_end`: the receipt is valid and every check but `client_connection` passed:
- * the request arrived through Gray's API, so the client's connection did not end in the attested VM. `partial` (1.7.1):
- * no check but `client_connection` failed, and the response bytes are shorter than what the entry queued for a client
- * that left (a `partial` check), so the answer's digest was not recomputed. `fail`: any other. A failed check comes
- * before `partial`, and `partial` before `not_end_to_end`.
+ * the request arrived through Gray's API, so the client's connection did not end in the attested VM. `partial`:
+ * no check but `client_connection` failed, and no unsupported feature appeared, and a partial response or missing/truncated
+ * stack transparency check occurred. `unsupported`: the signature and keyset digest verified, no other check failed,
+ * and the receipt uses a receipt version, translation policy, refusal code, or event kind this verifier does not know.
+ * `fail`: any other. Precedence: `fail` > `unsupported` > `partial` > `not_end_to_end` > `pass`.
  */
-export type ResponseReceiptVerdict = "pass" | "not_end_to_end" | "partial" | "fail";
+export type ResponseReceiptVerdict = "pass" | "not_end_to_end" | "partial" | "unsupported" | "fail";
 
 /** The verdict of a list of checks (`ResponseReceiptVerdict`). */
 export function receiptVerdictOf(checks: readonly ReceiptCheck[]): ResponseReceiptVerdict {
   const failed = checks.filter((check) => check.status === "fail");
   if (failed.some((check) => check.id !== CLIENT_CONNECTION_CHECK)) return "fail";
+  if (checks.some((check) => check.status === "unsupported")) return "unsupported";
   if (checks.some((check) => check.status === "partial")) return "partial";
   return failed.length === 0 ? "pass" : "not_end_to_end";
 }
+
+/**
+ * Why a receipt verdict is `partial` (exit code 5):
+ * - `client_response_short`: the client left mid-answer (`served_as: client_left`) with fewer bytes than queued;
+ * - `relay_changes_truncated`: `relay_stack.changed` omitted values or dropped entries without a verifiable
+ *   `relay_stack.changes_overflow` commitment;
+ * - `mandatory_check_missing`: a mandatory check for an attested release with `receipt_events: ["relay_stack_v2"]`
+ *   (such as `relay_stack.model` or an appended template's text) was absent so full replay could not complete.
+ */
+export type PartialReason = "client_response_short" | "mandatory_check_missing" | "relay_changes_truncated";
 
 /**
  * What the response bytes of a `partial` verdict were (1.7.1): the receipt says the client left
@@ -306,6 +352,8 @@ export interface ResponseReceiptVerification {
   readonly continuationExpanded: ReceiptContinuationExpanded | null;
   /** The response bytes were shorter than what the entry queued for a client that left (verdict `partial`), or null. */
   readonly partialResponse: PartialResponse | null;
+  /** Non-null iff `verdict === "partial"`: distinguishes short client reads from missing/truncated stack checks. */
+  readonly partialReason: PartialReason | null;
 }
 
 /** What a translated receipt's `request.translated` says, as the receipt records it (the checks say whether it replays). */
@@ -346,6 +394,13 @@ export interface StackAttemptRecord {
    */
   readonly changed: RelayStackChanges | null;
   /**
+   * Overflow accounting and canonical SHA-256 commitments (`relay_stack.changes_overflow`) when `changed`
+   * omitted values or dropped entries past the 8 KiB inline cap, or null when absent.
+   */
+  readonly changes_overflow: RelayStackChangesOverflow | null;
+  /** Egress-verified requested and upstream model names (`relay_stack.model`), or null when absent. */
+  readonly model: RelayStackModel | null;
+  /**
    * `request.forwarded.tls_hello`: `relay` when the TLS handshake with the vendor had the shape the relay's software
    * showed the egress (a call made in a vendor tunnel), null when it was the egress's own.
    */
@@ -373,6 +428,10 @@ export interface StackReceiptSummary {
    * `record_refused` or `feed_ended`; null when the record is whole.
    */
   readonly feed_incomplete: string | null;
+  /** Deduplicated appended template preimages embedded in `relay_stack.appended_texts` (empty when absent). */
+  readonly appended_texts: readonly RelayAppendedText[];
+  /** Count of appended template texts omitted past the `relay_stack.appended_texts` byte/item budget (0n when absent). */
+  readonly appended_texts_omitted: bigint;
 }
 
 /** A standard API the entry serves on a provider's own API (docs/design/standard-media-at-entry.md section 2.1). */
@@ -422,36 +481,41 @@ export function protocolForEndpoint(endpoint: string): ReceiptProtocol | null {
 }
 
 /**
- * Verify a served receipt from the text the customer received, through `@gray/attest`'s strict
- * reader (`parseReceiptText`, serde_json's reader). This is the entry point the CLI uses: a receipt
- * is an ACI document, so it must be read with the strict reader (integers stay `bigint`), not with a
- * plain JSON reader or a value assembled elsewhere.
+ * Verify a served receipt from the text the customer received, through `@gray/json`'s serde reader
+ * (the exact reader `@gray/attest`'s `parseReceiptText` uses: integers stay `bigint`). This is the
+ * entry point the CLI uses so that receipts with an unknown future `api_version` and changed fields
+ * still reach signature and keyset verification before classifying as `unsupported` vs `fail`.
  */
 export async function verifyResponseReceiptText(text: string, options: VerifyResponseReceiptOptions): Promise<ResponseReceiptVerification> {
-  const parsed = parseReceiptText(text);
-  if (!parsed.ok) {
-    return {
-      ok: false,
-      verdict: "fail",
-      checks: [fail("receipt_parse", parsed.message)],
-      receiptId: null,
-      keysetDigest: null,
-      receivedBodyHash: null,
-      forwardedBodyHash: null,
-      responseBodyHash: null,
-      protocol: null,
-      relayPolicy: "absent",
-      appended: [],
-      modified: [],
-      stack: null,
-      relayImage: null,
-      arrival: null,
-      translation: null,
-      continuationExpanded: null,
-      partialResponse: null,
-    };
+  const parseFail = (message: string): ResponseReceiptVerification => ({
+    ok: false,
+    verdict: "fail",
+    checks: [fail("receipt_parse", message)],
+    receiptId: null,
+    keysetDigest: null,
+    receivedBodyHash: null,
+    forwardedBodyHash: null,
+    responseBodyHash: null,
+    protocol: null,
+    relayPolicy: "absent",
+    appended: [],
+    modified: [],
+    stack: null,
+    relayImage: null,
+    arrival: null,
+    translation: null,
+    continuationExpanded: null,
+    partialResponse: null,
+    partialReason: null,
+  });
+  if (typeof text !== "string") return parseFail("not JSON text: the served value is not a string");
+  let value: Json;
+  try {
+    value = parseSerde(text);
+  } catch (error) {
+    return parseFail(`not JSON: ${error instanceof Error ? error.message : String(error)}`);
   }
-  return verifyResponseReceipt(parsed.value, options);
+  return verifyResponseReceipt(value, options);
 }
 
 /**
@@ -480,13 +544,18 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     translation: null as ReceiptTranslation | null,
     continuationExpanded: null as ReceiptContinuationExpanded | null,
     partialResponse: null as PartialResponse | null,
+    partialReason: null as PartialReason | null,
   };
-  const result = (): ResponseReceiptVerification => ({
-    ok: checks.every((check) => check.status !== "fail" && check.status !== "partial"),
-    verdict: receiptVerdictOf(checks),
-    checks,
-    ...state,
-  });
+  const result = (): ResponseReceiptVerification => {
+    const verdict = receiptVerdictOf(checks);
+    return {
+      ok: checks.every((check) => check.status !== "fail" && check.status !== "partial" && check.status !== "unsupported"),
+      verdict,
+      checks,
+      ...state,
+      partialReason: verdict === "partial" ? state.partialReason : null,
+    };
+  };
 
   // F-01: only a document that canonicalizes under the ACI subset may be checked. `verifyReceipt`
   // reports a non-canonicalizable value as `invalid_document` but still returns the parsed document,
@@ -541,21 +610,61 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     ...(checkRawResponseBody ? { responseBody: options.responseBytes } : {}),
   });
   const document = verification.document;
-  if (document !== null) {
-    state.receiptId = document.receipt_id;
-    state.keysetDigest = document.workload_keyset_digest;
-    state.receivedBodyHash = bodyHashOf(document, EVENT_REQUEST_RECEIVED);
-    state.forwardedBodyHash = bodyHashOf(document, EVENT_REQUEST_FORWARDED);
-    state.responseBodyHash = bodyHashOf(document, EVENT_RESPONSE_RETURNED);
-    state.relayImage = document.relay_image;
-    state.arrival = document.arrival ?? null;
-    const implied = protocolForEndpoint(document.endpoint);
-    state.protocol = options.protocol ?? implied;
+  if (document === null) {
+    // A receipt with a future `api_version` (e.g. `aci/2`) whose schema changed fails `parseReceipt`
+    // before `verifyReceipt` checks its signature. Verify the JCS signature and keyset digest directly
+    // so genuinely signed future versions return `unsupported` while forged/mismatched ones still FAIL.
+    const unknownEnvelope = await checkUnknownVersionEnvelope(receipt, sealed, keysetDigest);
+    if (unknownEnvelope !== null) {
+      state.receiptId = unknownEnvelope.receiptId;
+      state.keysetDigest = unknownEnvelope.keysetDigest;
+      checks.push(...unknownEnvelope.checks);
+      return result();
+    }
+    checks.push(...receiptChecks(verification, null, options, checkRawResponseBody, null));
+    return result();
   }
-  checks.push(...receiptChecks(verification, document, options, checkRawResponseBody));
-  if (document !== null && clientLeft && options.responseBytes !== undefined) checks.push(clientLeftRawCheck(options.responseBytes, state.responseBodyHash));
+  state.receiptId = document.receipt_id;
+  state.keysetDigest = document.workload_keyset_digest;
+  state.receivedBodyHash = bodyHashOf(document, EVENT_REQUEST_RECEIVED);
+  state.forwardedBodyHash = bodyHashOf(document, EVENT_REQUEST_FORWARDED);
+  state.responseBodyHash = bodyHashOf(document, EVENT_RESPONSE_RETURNED);
+  state.relayImage = document.relay_image;
+  state.arrival = document.arrival ?? null;
+  const implied = protocolForEndpoint(document.endpoint);
+  state.protocol = options.protocol ?? implied;
 
-  if (document === null) return result();
+  const has = (code: string): boolean => verification.problems.some((problem) => problem.code === code);
+  const cryptoOk =
+    !has("invalid_document") &&
+    !has("keyset_digest_mismatch") &&
+    !has("unknown_receipt_key") &&
+    !has("unsupported_signature_algo") &&
+    !has("bad_signature");
+  // Unknown receipt version (e.g. `aci/2`) with verified signature and keyset digest: return UNSUPPORTED
+  // without running v1 event/body checks that do not apply to a future format. Forged signatures and wrong
+  // keyset digests fall through to `receiptChecks` and FAIL.
+  if (
+    cryptoOk &&
+    document.api_version !== ACI_API_VERSION &&
+    document.api_version !== RECEIPT_API_VERSION_GRAY_API &&
+    UNKNOWN_VERSION_FORM.test(document.api_version)
+  ) {
+    checks.push(unsupportedCheck("receipt_version", `receipt version ${cleanToken(document.api_version)}`));
+    checks.push(pass("keyset_digest", document.workload_keyset_digest));
+    checks.push(pass("receipt_signature", document.key_id));
+    return result();
+  }
+
+  const eventCompat = cryptoOk ? detectUnsupportedEvents(document.event_log) : null;
+  checks.push(...receiptChecks(verification, document, options, checkRawResponseBody, eventCompat));
+  if (clientLeft && options.responseBytes !== undefined) checks.push(clientLeftRawCheck(options.responseBytes, state.responseBodyHash));
+
+  if (checks.some((check) => check.status === "unsupported")) {
+    if (options.expectedRelayImage !== undefined) checks.push(relayImageCheck(document.relay_image, options.expectedRelayImage));
+    return result();
+  }
+  if (eventCompat !== null && eventCompat.malformedUnknown !== null) return result();
 
   // Content checks are meaningful only once every cryptographic check passed: a tampered event log
   // or a document that did not canonicalize could otherwise make a plausible-looking append list
@@ -616,6 +725,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     const stack = stackChecks(document.event_log, protocol, options, checks, continuationExpanded);
     state.stack = stack.summary;
     state.partialResponse = stack.partial;
+    state.partialReason = stack.partialReason;
     return result();
   }
 
@@ -1034,6 +1144,54 @@ function translationChecks(input: {
   }
 }
 
+/** Domain tag of `relay_stack.changes_overflow.changes_sha256` (matches `deploy/tee/egress/stack_changes.go`). */
+const STACK_CHANGES_HASH_DOMAIN = "gray-relay-stack-changes/v1\0";
+
+/** Computes `SHA-256("gray-relay-stack-changes/v1\0" || raw(bodyChangesSha256) || raw(headerChangesSha256))`. */
+export function stackChangesOverflowDigest(bodyChangesSha256: string, headerChangesSha256: string): string | null {
+  const body = lowerHexBytes(bodyChangesSha256);
+  const header = lowerHexBytes(headerChangesSha256);
+  if (body === null || body.length !== 32 || header === null || header.length !== 32) return null;
+  const domain = utf8Bytes(STACK_CHANGES_HASH_DOMAIN);
+  const combined = new Uint8Array(domain.length + 64);
+  combined.set(domain, 0);
+  combined.set(body, domain.length);
+  combined.set(header, domain.length + 32);
+  return sha256BareHex(combined);
+}
+
+/** Merges two `PartialReason` values with deterministic severity precedence. */
+export function mergePartialReason(current: PartialReason | null, next: PartialReason | null): PartialReason | null {
+  if (current === null) return next;
+  if (next === null) return current;
+  const rank = (r: PartialReason): number =>
+    r === "relay_changes_truncated" ? 3 : r === "mandatory_check_missing" ? 2 : 1;
+  return rank(next) > rank(current) ? next : current;
+}
+
+/** Reads the top-level `"model"` string from a customer request JSON body (matching egress `validStackModelName`). */
+function extractRequestedModel(body: Uint8Array): { readonly ok: true; readonly model: string | null } | { readonly ok: false } {
+  let decoded: string;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body);
+  } catch {
+    return { ok: false };
+  }
+  let parsed: unknown;
+  try {
+    parsed = parsePlain(decoded);
+  } catch {
+    return { ok: false };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { ok: false };
+  const model = (parsed as Record<string, unknown>).model;
+  if (typeof model !== "string") return { ok: true, model: null };
+  if (!model.isWellFormed() || /[\u0000-\u001f\u007f]/.test(model)) return { ok: true, model: null };
+  const len = utf8Bytes(model).length;
+  if (len < 1 || len > 512) return { ok: true, model: null };
+  return { ok: true, model };
+}
+
 /**
  * The relay-stack checks (S26) over a log `checkEventLog` already accepted: one forwarded-body check
  * per attempt that has a `request.forwarded`, then the response digest when the customer kept the
@@ -1045,14 +1203,24 @@ function stackChecks(
   options: VerifyResponseReceiptOptions,
   checks: ReceiptCheck[],
   continuationExpanded: ReceiptContinuationExpanded | null,
-): { readonly summary: StackReceiptSummary; readonly partial: PartialResponse | null } {
+): { readonly summary: StackReceiptSummary; readonly partial: PartialResponse | null; readonly partialReason: PartialReason | null } {
   const attempts: MutableAttempt[] = [];
   let feedIncomplete: string | null = null;
+  let appendedTexts: RelayAppendedText[] = [];
+  let appendedTextsOmitted = 0n;
+  let receiptCarriesTransparencyEvents = false;
   for (const event of events) {
     const type = eventType(event);
     const current = attempts.at(-1);
     if (type === EVENT_RELAY_STACK_FEED_INCOMPLETE) {
       feedIncomplete = stringMember(event, "reason");
+    } else if (type === EVENT_RELAY_STACK_APPENDED_TEXTS) {
+      receiptCarriesTransparencyEvents = true;
+      const parsed = relayStackAppendedTextsSchema.safeParse(event);
+      if (parsed.success) {
+        appendedTexts = parsed.data.texts.map((entry) => ({ ...entry }));
+        appendedTextsOmitted = parsed.data.omitted;
+      }
     } else if (type === EVENT_ATTEMPT_STARTED) {
       attempts.push({
         n: String(get(event, "n")),
@@ -1068,6 +1236,8 @@ function stackChecks(
         modified: [],
         appended: [],
         changed: null,
+        changes_overflow: null,
+        model: null,
         tls_hello: null,
       });
     } else if (current === undefined) {
@@ -1083,6 +1253,19 @@ function stackChecks(
       if (parsed.success) {
         const { type: _type, n: _n, ...changes } = parsed.data;
         current.changed = changes as RelayStackChanges;
+      }
+    } else if (type === EVENT_RELAY_STACK_CHANGES_OVERFLOW) {
+      receiptCarriesTransparencyEvents = true;
+      const parsed = relayStackChangesOverflowSchema.safeParse(event);
+      if (parsed.success) {
+        const { type: _type, n: _n, ...overflow } = parsed.data;
+        current.changes_overflow = overflow as RelayStackChangesOverflow;
+      }
+    } else if (type === EVENT_RELAY_STACK_MODEL) {
+      receiptCarriesTransparencyEvents = true;
+      const parsed = relayStackModelSchema.safeParse(event);
+      if (parsed.success) {
+        current.model = { requested_model: parsed.data.requested_model, upstream_model: parsed.data.upstream_model };
       }
     } else if (type === EVENT_REQUEST_FORWARDED) {
       current.forwarded_body_hash = stringMember(event, "body_hash");
@@ -1103,9 +1286,21 @@ function stackChecks(
     }
   }
 
+  const strictTransparency = options.requireStackTransparency === true || receiptCarriesTransparencyEvents;
+  let partialReason: PartialReason | null = null;
+  const embeddedByKey = new Map<string, RelayAppendedText>();
+  for (const entry of appendedTexts) {
+    embeddedByKey.set(`${entry.template_id}\0${entry.position}\0${entry.text_sha256}`, entry);
+  }
+
   const texts = templateMap(options.templates);
   if (!texts.ok) checks.push(fail("templates", texts.message));
   const byId: ReadonlyMap<string, string> = texts.ok ? texts.byId : new Map();
+  const expandedDigest = continuationExpanded?.expanded_body_sha256 ?? options.outerContinuationExpanded?.expandedBodySha256 ?? null;
+  const replayBase = continuationExpanded !== null && options.expandedBody !== undefined ? options.expandedBody : options.receivedBody;
+  const canInspectRequestedModel = expandedDigest === null || options.expandedBody !== undefined;
+  const expectedRequestedModel = canInspectRequestedModel ? extractRequestedModel(replayBase) : null;
+
   for (const attempt of attempts) {
     const id = `attempt:${attempt.n}`;
     checks.push(pass(id, attemptSummary(attempt)));
@@ -1113,12 +1308,36 @@ function stackChecks(
     checks.push(pass(`${id}:relay_changes`, changesSummary(attempt.changed)));
     // Reported only when it differs from the egress's own handshake, like a change.
     if (attempt.tls_hello !== null) checks.push(pass(`${id}:tls_hello`, "the TLS handshake with the vendor had the shape the provider's software showed the egress (a vendor tunnel), not the egress's own"));
+
+    if (attempt.model !== null) {
+      if (expectedRequestedModel !== null && expectedRequestedModel.ok && attempt.model.requested_model !== expectedRequestedModel.model) {
+        checks.push(
+          fail(
+            `${id}:relay_model`,
+            `relay_stack.model requested_model is ${String(attempt.model.requested_model)}, received request body model is ${String(expectedRequestedModel.model)}`,
+          ),
+        );
+      } else {
+        checks.push(pass(`${id}:relay_model`, `requested ${attempt.model.requested_model ?? "(none)"} -> upstream ${attempt.model.upstream_model}`));
+      }
+    } else if (strictTransparency) {
+      checks.push(partialCheck(`${id}:relay_model`, "missing mandatory relay_stack.model event for attested release"));
+      partialReason = mergePartialReason(partialReason, "mandatory_check_missing");
+    }
+
     const applied: AppliedAppend[] = [];
     const missing: string[] = [];
     let textsOk = true;
     for (const record of attempt.appended) {
-      const text = byId.get(record.template_id);
+      const suppliedText = byId.get(record.template_id);
+      const embedded = embeddedByKey.get(`${record.template_id}\0${record.position}\0${record.text_sha256}`);
       const checkId = `${id}:appended_text:${checkIdPart(record.template_id)}`;
+      if (suppliedText !== undefined && embedded !== undefined && suppliedText !== embedded.text) {
+        checks.push(fail(checkId, "supplied --templates text disagrees with receipt relay_stack.appended_texts preimage"));
+        textsOk = false;
+        continue;
+      }
+      const text = suppliedText ?? embedded?.text;
       if (text === undefined) {
         missing.push(checkIdPart(record.template_id));
         continue;
@@ -1131,18 +1350,27 @@ function stackChecks(
         checks.push(fail(checkId, `${record.position} is not a ${protocol} position`));
         textsOk = false;
       } else {
-        checks.push(pass(checkId, actual));
+        checks.push(pass(checkId, suppliedText !== undefined ? actual : `${actual} (from receipt relay_stack.appended_texts)`));
         applied.push({ template_id: record.template_id, position: record.position, text_sha256: record.text_sha256, text });
       }
     }
     if (!textsOk) continue;
     if (missing.length > 0) {
-      checks.push(skip(`${id}:forwarded_body_jcs_sha256`, `not checked: no text supplied for the provider's template(s) ${missing.join(", ")} (--templates)`));
+      const detail = `not checked: no text supplied for the provider's template(s) ${missing.join(", ")} (--templates)${appendedTextsOmitted > 0n ? `; receipt relay_stack.appended_texts omitted ${appendedTextsOmitted} text(s)` : ""}`;
+      if (strictTransparency) {
+        checks.push(partialCheck(`${id}:forwarded_body_jcs_sha256`, detail));
+        partialReason = mergePartialReason(partialReason, "mandatory_check_missing");
+      } else {
+        checks.push(skip(`${id}:forwarded_body_jcs_sha256`, detail));
+      }
       continue;
+    }
+    if (appendedTextsOmitted > 0n && strictTransparency) {
+      checks.push(partialCheck(`${id}:appended_texts`, `receipt relay_stack.appended_texts omitted ${appendedTextsOmitted} text(s)`));
+      partialReason = mergePartialReason(partialReason, "mandatory_check_missing");
     }
     const expected = attempt.forwarded_body_jcs_sha256;
     const changed = attempt.changed;
-    const expandedDigest = continuationExpanded?.expanded_body_sha256 ?? options.outerContinuationExpanded?.expandedBodySha256 ?? null;
     if (expandedDigest !== null && options.expandedBody === undefined) {
       const policy = attempt.modified.every((op) => op.declared_in === GRAY_LANE_REWRITES_V2.id) ? GRAY_LANE_REWRITES_V2_TEXT : GRAY_LANE_REWRITES_V1;
       const bad = disallowedOps(policy, protocol, attempt.modified);
@@ -1159,14 +1387,74 @@ function stackChecks(
       continue;
     }
     // Only the body entries change the body: changed headers alone leave the declared replay as it is.
-    if (changed !== null && (changed.omitted > 0n || (changed.values === "omitted" && changed.body.length > 0))) {
+    const changedOverflowed = changed !== null && (changed.omitted > 0n || (changed.values === "omitted" && changed.body.length > 0));
+    if (attempt.changes_overflow !== null) {
+      const ov = attempt.changes_overflow;
+      const expectedCombined = stackChangesOverflowDigest(ov.body_changes_sha256, ov.header_changes_sha256);
+      if (expectedCombined === null || expectedCombined !== ov.changes_sha256) {
+        checks.push(
+          fail(
+            `${id}:relay_changes_overflow`,
+            `changes_sha256 is ${ov.changes_sha256}, expected ${String(expectedCombined)} from body_changes_sha256 and header_changes_sha256`,
+          ),
+        );
+        continue;
+      }
+      if (ov.body_jcs_sha256 !== expected) {
+        checks.push(
+          fail(
+            `${id}:relay_changes_overflow`,
+            `body_jcs_sha256 is ${ov.body_jcs_sha256}, request.forwarded body_jcs_sha256 is ${expected}`,
+          ),
+        );
+        continue;
+      }
+      const listedBody = BigInt(changed?.body.length ?? 0);
+      const listedHeaders = BigInt(changed?.headers.length ?? 0);
+      if (
+        ov.total_body_changes < listedBody ||
+        ov.total_header_changes < listedHeaders ||
+        ov.omitted_body_changes > ov.total_body_changes ||
+        ov.omitted_header_changes > ov.total_header_changes ||
+        (changed !== null && (listedBody + ov.omitted_body_changes !== ov.total_body_changes || listedHeaders + ov.omitted_header_changes !== ov.total_header_changes))
+      ) {
+        checks.push(
+          fail(
+            `${id}:relay_changes_overflow`,
+            `overflow counts inconsistent with listed changes (body ${listedBody}+${ov.omitted_body_changes} vs total ${ov.total_body_changes}; headers ${listedHeaders}+${ov.omitted_header_changes} vs total ${ov.total_header_changes})`,
+          ),
+        );
+        continue;
+      }
+      checks.push(
+        pass(
+          `${id}:relay_changes_overflow`,
+          `body ${ov.total_body_changes} (${ov.omitted_body_changes} omitted, +${ov.omitted_body_added_bytes}/-${ov.omitted_body_removed_bytes} B omitted), headers ${ov.total_header_changes} (${ov.omitted_header_changes} omitted); changes_sha256 ${ov.changes_sha256}`,
+        ),
+      );
+      if (changedOverflowed) {
+        checks.push(
+          skip(
+            `${id}:forwarded_body_jcs_sha256`,
+            `not recomputed: the deployment's changes exceeded the inline budget and are attested by the verified relay_stack.changes_overflow commitment ${ov.changes_sha256} (body_jcs_sha256 ${expected})`,
+          ),
+        );
+        continue;
+      }
+    }
+    if (changedOverflowed) {
       const why = changed.omitted > 0n ? `leaves ${changed.omitted} change(s) out` : "names the changed paths but not their values";
-      checks.push(skip(`${id}:forwarded_body_jcs_sha256`, `not checked: the deployment changed the request and the receipt ${why}, so the forwarded body cannot be recomputed`));
+      const detail = `not checked: the deployment changed the request and the receipt ${why}, so the forwarded body cannot be recomputed`;
+      if (strictTransparency) {
+        checks.push(partialCheck(`${id}:forwarded_body_jcs_sha256`, `${detail} (missing relay_stack.changes_overflow commitment)`));
+        partialReason = mergePartialReason(partialReason, "relay_changes_truncated");
+      } else {
+        checks.push(skip(`${id}:forwarded_body_jcs_sha256`, detail));
+      }
       continue;
     }
     const relayEntries = changed === null ? 0 : changed.body.length;
     const what = `${attempt.modified.length} op(s) then ${applied.length} append(s)${changed === null ? "" : ` then the deployment's ${relayEntries} change(s)`}`;
-    const replayBase = continuationExpanded !== null && options.expandedBody !== undefined ? options.expandedBody : options.receivedBody;
     const declared = replayForwarded(replayBase, protocol, attempt.modified, applied);
     const replay = declared === null || changed === null || relayEntries === 0 ? declared : applyRelayChanges(declared, changed.body);
     const actual = replay === null ? null : stackBodyDigest(replay);
@@ -1257,6 +1545,7 @@ function stackChecks(
         } else {
           checks.push(partialCheck("response_events_sha256", `${shorter}: ${mismatch}, and no ${protocol} terminal event`));
           partial = { served_as: "client_left", served_attempt: servedAttempt, bytes_received: response.length, events_received: chain.count() };
+          partialReason = mergePartialReason(partialReason, "client_response_short");
         }
       }
     } else if (bodySha256 !== null) {
@@ -1269,6 +1558,7 @@ function stackChecks(
       } else {
         checks.push(partialCheck("response_body_sha256", `${shorter}: ${mismatch}, and it is not a whole JSON text`));
         partial = { served_as: "client_left", served_attempt: servedAttempt, bytes_received: response.length, events_received: null };
+        partialReason = mergePartialReason(partialReason, "client_response_short");
       }
     }
     if (served !== undefined && replaced === false && received !== null) {
@@ -1309,8 +1599,10 @@ function stackChecks(
     served_as: servedAs,
     rewrites: rewrites.map((rewrite) => ({ seq: rewrite.seq === undefined ? null : String(rewrite.seq), op: rewrite.op, path: rewrite.path })),
     feed_incomplete: feedIncomplete,
+    appended_texts: appendedTexts,
+    appended_texts_omitted: appendedTextsOmitted,
   };
-  return { summary, partial };
+  return { summary, partial, partialReason };
 }
 
 /**
@@ -1350,6 +1642,7 @@ type MutableAttempt = {
  */
 const REFUSAL_MEANINGS: ReadonlyMap<string, string> = new Map([
   ["stack_account_cooling", "the deployment's account was resting after a vendor limit or error, so no vendor was called; the deployment may retry on another account"],
+  ["stack_high_risk_beta_refused", "the deployment added a high-risk anthropic-beta flag not sent by the client, so no vendor was called"],
   ["stack_identity_mismatch", "the deployment sent a client-identity header whose value is not the one registered for its account, so no vendor was called"],
 ]);
 
@@ -1431,11 +1724,195 @@ function routingPreferenceCheck(receivedBody: Uint8Array, events: readonly Json[
   return pass("routing_preference", "the body asked for verifiable routes, and every attempt the receipt records is at one");
 }
 
+const KNOWN_EVENT_TYPES_SET: ReadonlySet<string> = new Set<string>(KNOWN_EVENT_TYPES);
+const UNKNOWN_VERSION_FORM = /^[A-Za-z0-9][A-Za-z0-9._+/:-]{0,63}$/;
+const FORWARD_COMPAT_ID_FORM = /^[a-z][a-z0-9._-]{0,127}$/;
+const REFUSED_HEADER_FORM = /^[a-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
+
+interface UnsupportedEventAnalysis {
+  readonly unsupportedOnly: boolean;
+  readonly what: string;
+  readonly malformedUnknown: string | null;
+}
+
+/**
+ * Inspect a cryptographically verified `aci/1` receipt's `event_log` for forward-compatible additions
+ * this verifier does not know:
+ * - unknown event kinds (never silently ignored);
+ * - unknown translation policies (`request.translated.declared_in`);
+ * - unknown refusal codes (`attempt.refused.code`, `relay_policy.refused.reason_code`).
+ *
+ * Replaces only those unknown values with valid stand-ins and runs `checkEventLog` on the sanitized log
+ * so any real structural/schema defect still produces `FAIL` rather than `UNSUPPORTED`.
+ */
+function detectUnsupportedEvents(events: readonly Json[]): UnsupportedEventAnalysis | null {
+  const reasons: string[] = [];
+  const sanitized: Json[] = [];
+  let inAttempt = false;
+  let forwardedInAttempt = false;
+  let malformedUnknown: string | null = null;
+
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index] as Json;
+    const type = eventType(event);
+    if (type === undefined) {
+      sanitized.push(event);
+      continue;
+    }
+    if (!KNOWN_EVENT_TYPES_SET.has(type)) {
+      if (index > 0 && FORWARD_COMPAT_ID_FORM.test(type)) {
+        reasons.push(`event kind ${cleanToken(type)}`);
+        // Omit unknown event kind from structural replay so surrounding known events are still validated.
+      } else {
+        malformedUnknown = `event ${index} has malformed unknown event type ${JSON.stringify(cleanToken(type))}`;
+        sanitized.push(event);
+      }
+      continue;
+    }
+    if (type === EVENT_REQUEST_TRANSLATED) {
+      const declaredIn = get(event, "declared_in");
+      if (
+        typeof declaredIn === "string" &&
+        FORWARD_COMPAT_ID_FORM.test(declaredIn) &&
+        !(TRANSLATION_POLICIES as readonly string[]).includes(declaredIn)
+      ) {
+        reasons.push(`translation policy ${cleanToken(declaredIn)} in request.translated`);
+        sanitized.push({ ...(event as JsonObject), declared_in: TRANSLATION_POLICIES[0] });
+        continue;
+      }
+    } else if (type === EVENT_RELAY_POLICY_REFUSED) {
+      const reasonCode = get(event, "reason_code");
+      if (
+        typeof reasonCode === "string" &&
+        FORWARD_COMPAT_ID_FORM.test(reasonCode) &&
+        !(RELAY_POLICY_REASON_CODES as readonly string[]).includes(reasonCode)
+      ) {
+        reasons.push(`refusal code ${cleanToken(reasonCode)} in relay_policy.refused`);
+        sanitized.push({ ...(event as JsonObject), reason_code: RELAY_POLICY_REASON_CODES[0] });
+        continue;
+      }
+    } else if (type === EVENT_ATTEMPT_REFUSED) {
+      const code = get(event, "code");
+      const knownCheck = (STACK_CHECK_REFUSAL_CODES as readonly string[]).includes(String(code));
+      const knownDial = (STACK_DIAL_REFUSAL_CODES as readonly string[]).includes(String(code));
+      if (typeof code === "string" && FORWARD_COMPAT_ID_FORM.test(code) && !knownCheck && !knownDial) {
+        const path = get(event, "path");
+        const header = get(event, "header");
+        const pathOk = path === undefined || (typeof path === "string" && path.length >= 1 && path.length <= 256 && path.startsWith("/"));
+        const headerOk = header === undefined || (typeof header === "string" && REFUSED_HEADER_FORM.test(header));
+        if (pathOk && headerOk) {
+          reasons.push(`refusal code ${cleanToken(code)} in attempt.refused`);
+          const standIn: Record<string, Json> = { ...(event as JsonObject) };
+          standIn.code = inAttempt && forwardedInAttempt ? STACK_DIAL_REFUSAL_CODES[0] : STACK_CHECK_REFUSAL_CODES[0];
+          delete standIn.path;
+          delete standIn.header;
+          sanitized.push(standIn);
+          inAttempt = false;
+          forwardedInAttempt = false;
+          continue;
+        }
+      }
+      inAttempt = false;
+      forwardedInAttempt = false;
+    } else if (type === EVENT_ATTEMPT_STARTED) {
+      inAttempt = true;
+      forwardedInAttempt = false;
+    } else if (type === EVENT_REQUEST_FORWARDED) {
+      if (inAttempt) forwardedInAttempt = true;
+    } else if (type === EVENT_UPSTREAM_RESPONSE) {
+      inAttempt = false;
+      forwardedInAttempt = false;
+    }
+    sanitized.push(event);
+  }
+
+  if (malformedUnknown !== null) {
+    return { unsupportedOnly: false, what: "", malformedUnknown };
+  }
+  if (reasons.length === 0) return null;
+  const remainingIssues = checkEventLog(sanitized);
+  if (remainingIssues.length > 0) {
+    return { unsupportedOnly: false, what: "", malformedUnknown: null };
+  }
+  const unique = [...new Set(reasons)];
+  return { unsupportedOnly: true, what: unique.join("; "), malformedUnknown: null };
+}
+
+/**
+ * When `parseReceipt` rejects a future `api_version` document (e.g. `aci/2` with changed fields),
+ * verify its keyset digest and Ed25519 signature over the canonical JCS bytes directly. Returns
+ * `null` when the document is not an unknown receipt version (normal parse failure).
+ */
+async function checkUnknownVersionEnvelope(
+  receipt: Json,
+  sealed: SealedKeyset,
+  keysetDigest: string,
+): Promise<{ readonly receiptId: string | null; readonly keysetDigest: string | null; readonly checks: readonly ReceiptCheck[] } | null> {
+  if (!isObject(receipt)) return null;
+  const apiVersion = get(receipt, "api_version");
+  if (
+    typeof apiVersion !== "string" ||
+    !UNKNOWN_VERSION_FORM.test(apiVersion) ||
+    apiVersion === ACI_API_VERSION ||
+    apiVersion === RECEIPT_API_VERSION_GRAY_API
+  ) {
+    return null;
+  }
+  const checks: ReceiptCheck[] = [];
+  const rawReceiptId = get(receipt, "receipt_id");
+  const receiptId = typeof rawReceiptId === "string" ? rawReceiptId : null;
+  const digest = get(receipt, "workload_keyset_digest");
+  const keyId = get(receipt, "key_id");
+  const signature = get(receipt, "signature");
+
+  let cryptoOk = true;
+  if (typeof digest !== "string" || digest !== keysetDigest) {
+    cryptoOk = false;
+    checks.push(fail("keyset_digest", `receipt names ${String(digest)}, keyset is ${keysetDigest}`));
+  } else {
+    checks.push(pass("keyset_digest", digest));
+  }
+
+  const key = typeof keyId === "string" ? sealed.keyset.receipt_signing_keys.find((entry) => entry.key_id === keyId) : undefined;
+  if (key === undefined) {
+    cryptoOk = false;
+    checks.push(fail("receipt_signature", `the keyset lists no receipt key ${String(keyId)}`));
+  } else if (key.algo !== ALGO_ED25519) {
+    cryptoOk = false;
+    checks.push(fail("receipt_signature", `unsupported receipt key algorithm: ${key.algo}`));
+  } else if (typeof signature !== "string") {
+    cryptoOk = false;
+    checks.push(fail("receipt_signature", "missing or non-string signature"));
+  } else {
+    let signingInput: Uint8Array | null = null;
+    try {
+      signingInput = receiptSigningInput(receipt);
+    } catch (error) {
+      cryptoOk = false;
+      checks.push(fail("receipt_signature", error instanceof Error ? error.message : String(error)));
+    }
+    if (signingInput !== null && !(await ed25519VerifyHex(key.public_key, signingInput, signature))) {
+      cryptoOk = false;
+      checks.push(fail("receipt_signature", `the signature does not verify under ${key.key_id}`));
+    } else if (signingInput !== null) {
+      checks.push(pass("receipt_signature", key.key_id));
+    }
+  }
+
+  if (cryptoOk) {
+    checks.unshift(unsupportedCheck("receipt_version", `receipt version ${cleanToken(apiVersion)}`));
+  } else {
+    checks.unshift(fail("receipt_version", `not ${ACI_API_VERSION}: ${cleanToken(apiVersion)}`));
+  }
+  return { receiptId, keysetDigest: typeof digest === "string" ? digest : null, checks };
+}
+
 function receiptChecks(
   verification: Awaited<ReturnType<typeof verifyReceipt>>,
   document: ReceiptDocument | null,
   options: VerifyResponseReceiptOptions,
   checkRawResponseBody: boolean,
+  eventCompat: UnsupportedEventAnalysis | null,
 ): ReceiptCheck[] {
   const checks: ReceiptCheck[] = [];
   if (document === null) {
@@ -1476,8 +1953,15 @@ function receiptChecks(
     checks.push(pass("receipt_signature", document.key_id));
   }
 
-  if (has("invalid_event_log")) checks.push(fail("event_log", problemOf("invalid_event_log")));
-  else checks.push(pass("event_log", `${document.event_log.length} events`));
+  if (eventCompat !== null && eventCompat.malformedUnknown !== null) {
+    checks.push(fail("event_log", eventCompat.malformedUnknown));
+  } else if (eventCompat !== null && eventCompat.unsupportedOnly) {
+    checks.push(unsupportedCheck("event_log", eventCompat.what));
+  } else if (has("invalid_event_log")) {
+    checks.push(fail("event_log", problemOf("invalid_event_log")));
+  } else {
+    checks.push(pass("event_log", `${document.event_log.length} events`));
+  }
 
   if (options.outerContinuationExpanded !== undefined) {
     const receivedHash = bodyHashOf(document, EVENT_REQUEST_RECEIVED);
@@ -1706,4 +2190,13 @@ function skip(id: string, detail: string): ReceiptCheck {
 
 function partialCheck(id: string, detail: string): ReceiptCheck {
   return { id, status: "partial", detail };
+}
+
+function cleanToken(text: string): string {
+  const escaped = text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (ch) => `\\u${(ch.codePointAt(0) ?? 0).toString(16).padStart(4, "0")}`);
+  return escaped.length > 80 ? `${escaped.slice(0, 77)}...` : escaped;
+}
+
+function unsupportedCheck(id: string, what: string): ReceiptCheck {
+  return { id, status: "unsupported", detail: `this receipt uses ${what} that gray-lane-verify ${PACKAGE_VERSION} does not know; update gray-lane-verify` };
 }

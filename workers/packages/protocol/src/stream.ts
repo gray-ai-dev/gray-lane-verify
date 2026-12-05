@@ -504,8 +504,8 @@ function parseAnthropic(v: Json, out: CanonicalEvent[]): void {
       break;
     }
     case "message_delta": {
-      const usage = rawUsage(p, v);
-      if (usage !== undefined) out.push({ type: "usage", usage: parseUsage(p, usage) });
+      const raw = rawUsage(p, v);
+      if (raw !== undefined) out.push({ type: "usage", usage: parseUsage(p, normalizeAnthropicDeltaUsage(raw)) });
       const delta = get(v, "delta");
       if (delta !== undefined) {
         const reason = optionalFinishReason(delta, "stop_reason", p);
@@ -855,8 +855,12 @@ export class ProtocolStreamDecoder {
   }
 
   private mergeUsage(v: Json): void {
-    const usage = rawUsage(this.protocol, v);
-    if (usage === undefined) return;
+    const raw = rawUsage(this.protocol, v);
+    if (raw === undefined) return;
+    const usage =
+      this.protocol === "anthropic_messages" && asStr(get(v, "type")) === "message_delta"
+        ? normalizeAnthropicDeltaUsage(raw)
+        : raw;
     parseUsage(this.protocol, usage);
     // Copied, not merged in place: a caller may still hold the object `rawUsage()` returned.
     this.accumulatedUsage = mergeJson(cloneJson(this.accumulatedUsage), usage) as JsonObject;
@@ -1272,6 +1276,38 @@ function mergeIdentity(current: string | null, incoming: string | null, protocol
 /** What a fragment's event carries as its call's id or name: the merged one when the fragment says nothing. */
 function identityOf(own: string | null, merged: string | null): string | null {
   return own === null || own === "" ? merged : own;
+}
+
+/**
+ * Anthropic `MessageDeltaUsage` optional counters documented as `integer | null`:
+ * omitting `null` entries on `message_delta` lets `mergeJson` preserve the earlier `message_start`
+ * counters monotonically (non-null overwrites, null preserves prior value) instead of rejecting
+ * the entire usage object as invalid.
+ */
+const ANTHROPIC_DELTA_NULLABLE_COUNTERS: ReadonlySet<string> = new Set([
+  "input_tokens",
+  "cache_creation_input_tokens",
+  "cache_read_input_tokens",
+]);
+
+function normalizeAnthropicDeltaUsage(usage: Json): Json {
+  // Anthropic's MessageDeltaUsage schema requires a non-negative integer `output_tokens`
+  // alongside optional nullable `input_tokens` / cache counters. Without a valid `output_tokens`,
+  // keep the raw object untouched so malformed usage objects (e.g. `{"input_tokens": null}`)
+  // remain rejected consistently with the conformance corpus.
+  if (!isObject(usage) || asU64(usage.output_tokens) === undefined) return usage;
+  let stripped: JsonObject | null = null;
+  for (const key of Object.keys(usage)) {
+    if (usage[key] === null && ANTHROPIC_DELTA_NULLABLE_COUNTERS.has(key)) {
+      if (stripped === null) {
+        stripped = {};
+        for (const k of Object.keys(usage)) {
+          if (!(usage[k] === null && ANTHROPIC_DELTA_NULLABLE_COUNTERS.has(k))) stripped[k] = usage[k] as Json;
+        }
+      }
+    }
+  }
+  return stripped ?? usage;
 }
 
 /**

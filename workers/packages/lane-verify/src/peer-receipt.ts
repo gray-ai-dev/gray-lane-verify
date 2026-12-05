@@ -65,13 +65,16 @@ import { readUnverifiedBootClaims, type QuoteVerifier } from "./attestation.ts";
 import { verifyPeerAttestation, type PeerReleaseList } from "./peer.ts";
 import {
   checkContinuationExpandedEvent,
+  mergePartialReason,
   protocolForEndpoint,
   verifyResponseReceipt,
+  type PartialReason,
   type ReceiptCheck,
   type ReceiptContinuationExpanded,
   type StackReceiptSummary,
   type TemplateText,
 } from "./receipt.ts";
+import { releaseRequiresStackTransparency } from "./release-list.ts";
 import { STACK_RELAY_ID_PATTERN } from "./stack-boot.ts";
 
 /** The stack VM's refusals before any frame (`@gray/lane-wire` PEER_REFUSAL_STATUS): it registered nothing, so it made no receipt. */
@@ -313,6 +316,12 @@ export interface VerifyPeerReceiptsOptions {
   readonly nowSecs: bigint;
   /** The answers by attempt number (decimal text), as `peerNumbersToFetch` named them. */
   readonly answers: ReadonlyMap<string, PeerAnswer | PeerAnswerError>;
+  /**
+   * Optional out-of-band Ed25519 deployment signing public key pin (64 lower-case hex, `--provider-key`).
+   * Never required: when omitted, each attempt defaults to the entry-attested `outer.peer_relay_keys[n]`
+   * key when present. When supplied alongside `outer.peer_relay_keys[n]`, both must agree.
+   */
+  readonly expectedRelayPublicKey?: string;
 }
 
 /** What one attempt number's records said, for the machine output. */
@@ -330,7 +339,7 @@ export interface PeerReceiptSummary {
 }
 
 export interface PeerReceiptsVerification {
-  /** Every check passed or was skipped: false when one failed, and when a record had expired. */
+  /** Every check passed or was skipped: false when one failed, was unsupported, was partial, or a record had expired. */
   readonly ok: boolean;
   readonly checks: readonly ReceiptCheck[];
   readonly peers: readonly PeerReceiptSummary[];
@@ -346,6 +355,13 @@ export interface PeerReceiptsVerification {
    * AND zero non-collateral peer checks failed.
    */
   readonly collateralUnreachable: boolean;
+  /**
+   * True only when at least one peer's verified inner receipt used an unsupported version, policy, refusal code,
+   * or event kind, AND zero non-collateral peer checks failed AND collateral was reachable.
+   */
+  readonly unsupported?: boolean;
+  /** Non-null when an inner stack receipt was `partial` and zero non-collateral peer checks failed and none was unsupported. */
+  readonly partialReason?: PartialReason | null;
 }
 
 /** Check every peer attempt of a verified outer receipt against the entry's answers (the module's comment). */
@@ -355,7 +371,7 @@ export async function verifyPeerReceipts(options: VerifyPeerReceiptsOptions): Pr
   const attempts = outerPeerAttempts(options.outer);
   if (attempts.length === 0) {
     checks.push(skip("peers", "the receipt names no peer attempt: no stack VM served any part of the request"));
-    return { ok: true, checks, peers, expired: [], tied: null, collateralUnreachable: false };
+    return { ok: true, checks, peers, expired: [], tied: null, collateralUnreachable: false, unsupported: false, partialReason: null };
   }
   const outerEvents = get(options.outer, "event_log");
   const outerExpandedEvents = Array.isArray(outerEvents) ? findEvents(outerEvents as readonly Json[], EVENT_REQUEST_CONTINUATION_EXPANDED) : [];
@@ -373,6 +389,8 @@ export async function verifyPeerReceipts(options: VerifyPeerReceiptsOptions): Pr
   const expiredNumbers: string[] = [];
   let peerCollateralUnreachable = false;
   let peerNonCollateralFailed = false;
+  let peerUnsupported = false;
+  let peerPartialReason: PartialReason | null = null;
   for (const [index, attempt] of attempts.entries()) {
     const id = `peer:${attempt.n}`;
     if (lastOf.get(attempt.n) !== attempt) {
@@ -411,23 +429,30 @@ export async function verifyPeerReceipts(options: VerifyPeerReceiptsOptions): Pr
     peers.push(checked.summary);
     if (checked.collateralUnreachable) peerCollateralUnreachable = true;
     else if (checked.failed) peerNonCollateralFailed = true;
+    if (checked.unsupported) peerUnsupported = true;
+    peerPartialReason = mergePartialReason(peerPartialReason, checked.partialReason);
   }
   const outerExpandedFailed = checks.some((check) => check.id === "continuation_expanded" && check.status === "fail");
+  const anyNonCollateralFailed = peerNonCollateralFailed || outerExpandedFailed;
+  const effectiveCollateralUnreachable = peerCollateralUnreachable && !anyNonCollateralFailed;
+  const effectiveUnsupported = peerUnsupported && !anyNonCollateralFailed && !effectiveCollateralUnreachable;
   return {
     ok: checks.every((check) => check.status === "pass" || check.status === "skip"),
     checks,
     peers,
     expired: expiredNumbers,
     tied: tiesServedAttempt(options.outer, checks),
-    collateralUnreachable: peerCollateralUnreachable && !peerNonCollateralFailed && !outerExpandedFailed,
+    collateralUnreachable: effectiveCollateralUnreachable,
+    unsupported: effectiveUnsupported,
+    partialReason: anyNonCollateralFailed || effectiveCollateralUnreachable || effectiveUnsupported ? null : peerPartialReason,
   };
 }
 
 /**
  * The attempt that served the answer, when a provider's VM answered it and its peer checks tie the answer: no
- * `peer:<n>` check failed or expired, the inner receipt's signature, `peer_entry` and `served_attempt` passed, and
- * `response_returned` passed, or was skipped for an answer the client got only part of (`client_left`,
- * `replaced_error`). Else null.
+ * `peer:<n>` check failed, expired, or was unsupported, the inner receipt's signature, `peer_entry` and
+ * `served_attempt` passed, and `response_returned` passed, or was skipped for an answer the client got only part of
+ * (`client_left`, `replaced_error`). Else null.
  */
 function tiesServedAttempt(outer: Json, checks: readonly ReceiptCheck[]): string | null {
   const outerEvents = get(outer, "event_log");
@@ -436,7 +461,7 @@ function tiesServedAttempt(outer: Json, checks: readonly ReceiptCheck[]): string
   if (typeof served !== "bigint") return null;
   const id = `peer:${served}`;
   const own = checks.filter((check) => check.id === id || check.id.startsWith(`${id}:`));
-  if (own.some((check) => check.status === "fail" || check.status === "expired")) return null;
+  if (own.some((check) => check.status === "fail" || check.status === "expired" || check.status === "unsupported")) return null;
   const statusOf = (name: string): string | undefined => own.find((check) => check.id === `${id}:${name}`)?.status;
   if (statusOf("receipt_signature") !== "pass" || statusOf("peer_entry") !== "pass" || statusOf("served_attempt") !== "pass") return null;
   const partial = get(returned, "replaced_error") === true || get(returned, "served_as") === "client_left";
@@ -461,6 +486,21 @@ interface CheckedPeer {
   readonly summary: PeerReceiptSummary;
   readonly failed: boolean;
   readonly collateralUnreachable: boolean;
+  readonly unsupported: boolean;
+  readonly partialReason: PartialReason | null;
+}
+
+/** Reads the entry-attested Ed25519 relay signing key for attempt `n` from `outer.peer_relay_keys`. */
+function outerPeerRelayKey(outer: Json, n: bigint): { readonly ok: true; readonly key: string | null } | { readonly ok: false; readonly message: string } {
+  const map = get(outer, "peer_relay_keys");
+  if (map === undefined || map === null) return { ok: true, key: null };
+  if (!isObject(map)) return { ok: false, message: "outer receipt peer_relay_keys is not an object" };
+  const value = get(map, n.toString());
+  if (value === undefined) return { ok: true, key: null };
+  if (typeof value !== "string" || !HEX32.test(value)) {
+    return { ok: false, message: `outer receipt peer_relay_keys[${n}] is not 32 bytes of lowercase hex` };
+  }
+  return { ok: true, key: value };
 }
 
 async function checkPeer(
@@ -475,7 +515,33 @@ async function checkPeer(
   const summary = { ...emptySummary(attempt.n), host: answer.attestation.host, relay_id: answer.attestation.relay_id } as { -readonly [K in keyof PeerReceiptSummary]: PeerReceiptSummary[K] };
   if (answer.n !== attempt.n) {
     checks.push(fail(`${id}:answer`, `the entry answered for attempt ${answer.n}`));
-    return { summary, failed: true, collateralUnreachable: false };
+    return { summary, failed: true, collateralUnreachable: false, unsupported: false, partialReason: null };
+  }
+
+  // Resolve expected Ed25519 deployment signing key: default automatically to the entry-attested
+  // outer `peer_relay_keys[n]`; if an optional out-of-band `--provider-key` is also supplied, both must agree.
+  const outerKey = outerPeerRelayKey(options.outer, attempt.n);
+  if (!outerKey.ok) {
+    checks.push(fail(`${id}:attestation:relay_key_pin`, outerKey.message));
+    checks.push(skip(`${id}:inner_receipt`, "not checked: outer peer_relay_keys is malformed"));
+    return { summary, failed: true, collateralUnreachable: false, unsupported: false, partialReason: null };
+  }
+  let expectedRelayPublicKey: string | undefined = outerKey.key ?? undefined;
+  let relayKeySource: "outer" | "override" | "both" | null = outerKey.key === null ? null : "outer";
+  if (options.expectedRelayPublicKey !== undefined) {
+    const pinned = options.expectedRelayPublicKey.toLowerCase();
+    if (!HEX32.test(pinned)) {
+      checks.push(fail(`${id}:attestation:relay_key_pin`, "the expected deployment key (--provider-key) is not 32 bytes as hex"));
+      checks.push(skip(`${id}:inner_receipt`, "not checked: expected deployment key is malformed"));
+      return { summary, failed: true, collateralUnreachable: false, unsupported: false, partialReason: null };
+    }
+    if (outerKey.key !== null && outerKey.key !== pinned) {
+      checks.push(fail(`${id}:attestation:relay_key_pin`, `outer receipt peer_relay_keys[${attempt.n}] is ${outerKey.key}, does not match --provider-key ${pinned}`));
+      checks.push(skip(`${id}:inner_receipt`, "not checked: outer peer_relay_keys disagrees with --provider-key"));
+      return { summary, failed: true, collateralUnreachable: false, unsupported: false, partialReason: null };
+    }
+    expectedRelayPublicKey = pinned;
+    relayKeySource = outerKey.key === null ? "override" : "both";
   }
 
   // 1. The attestation, as the entry checked it before it sent (section 4.3).
@@ -492,6 +558,7 @@ async function checkPeer(
     // The stack VM's keyset signed its record then too: its not_after is held to served_at, not to now.
     ...(servedAtOf(options.outer) === null ? {} : { releaseAt: servedAtOf(options.outer) as bigint, keysetAt: servedAtOf(options.outer) as bigint }),
     expectedRelayId: served.relay_id,
+    ...(expectedRelayPublicKey === undefined ? {} : { expectedRelayPublicKey }),
     quoteVerifier: options.quoteVerifier,
   });
   const v = verified.verification;
@@ -510,7 +577,7 @@ async function checkPeer(
     for (const check of failedChecks) checks.push(fail(`${id}:attestation:${check.id}`, check.detail));
     if (!attestationOnlyCollateral) {
       checks.push(skip(`${id}:inner_receipt`, "not checked: the stack VM's attestation did not verify"));
-      return { summary, failed: true, collateralUnreachable: false };
+      return { summary, failed: true, collateralUnreachable: false, unsupported: false, partialReason: null };
     }
     const unverifiedKeysetDigest = v!.keysetDigest as string;
     summary.keyset_digest = unverifiedKeysetDigest;
@@ -545,6 +612,10 @@ async function checkPeer(
     const listLine = verified.checks.find((check) => check.id === "release_list")?.detail ?? "";
     checks.push(pass(`${id}:attestation`, `stack VM ${served.host === "" ? "over its session" : served.host}: keyset ${v.keysetDigest}, stack release ${v.composeHash}, OS image ${v.osImageHash}; ${listLine}`));
     checks.push(pass(`${id}:relay`, `deployment ${facts.identity.relayId} runs ${relayImage} (signed by the deployment key)`));
+    if (expectedRelayPublicKey !== undefined) {
+      const from = relayKeySource === "outer" ? "from outer peer_relay_keys" : relayKeySource === "both" ? "from outer peer_relay_keys and --provider-key" : "from --provider-key";
+      checks.push(pass(`${id}:relay_key_pin`, `${expectedRelayPublicKey} (${from})`));
+    }
 
     // 2. The commitment opens to this boot and the outer receipt's inner digest.
     const commitment = peerCommitment({
@@ -558,14 +629,21 @@ async function checkPeer(
     else checks.push(fail(`${id}:commitment`, `the outer receipt's peer is ${attempt.peer}; this attestation${attempt.inner === null ? "" : " and the inner digest"} commit to ${commitment}`));
   }
 
+  let innerPartialReason: PartialReason | null = null;
   const finish = (): CheckedPeer => {
-    const nonCollateralFailed = checks
-      .slice(peerStart)
-      .some((check) => check.status === "fail" && check.id !== `${id}:attestation:quote`);
+    const slice = checks.slice(peerStart);
+    const nonCollateralFailed = slice.some((check) => check.status === "fail" && check.id !== `${id}:attestation:quote`);
+    const anyUnsupported = slice.some((check) => check.status === "unsupported");
     if (attestationOnlyCollateral) {
-      return { summary, failed: true, collateralUnreachable: !nonCollateralFailed };
+      return { summary, failed: true, collateralUnreachable: !nonCollateralFailed, unsupported: false, partialReason: null };
     }
-    return { summary, failed: nonCollateralFailed, collateralUnreachable: false };
+    return {
+      summary,
+      failed: nonCollateralFailed,
+      collateralUnreachable: false,
+      unsupported: !nonCollateralFailed && anyUnsupported,
+      partialReason: nonCollateralFailed || anyUnsupported ? null : innerPartialReason,
+    };
   };
   const keysetDigest = v!.keysetDigest as string;
 
@@ -668,12 +746,14 @@ async function checkPeer(
   // The client got only part of what the stack VM released: it left mid-stream (frames already on the hop never reached
   // it), or the entry ended the stream with Gray's error. The outer response.returned is not tied to the inner one.
   const partial = get(outerReturned, "replaced_error") === true ? "replaced_error" : get(outerReturned, "served_as") === "client_left" ? "client_left" : null;
+  const requireStackTransparency = releaseRequiresStackTransparency(verified.releaseEntry ?? null);
   const inner = await verifyResponseReceipt(receipt, {
     receivedBody: outerExpanded !== null && expandedHopBody !== undefined ? expandedHopBody : hopBody,
     templates: options.templates,
     keyset: sealed,
     expectedKeysetDigest: keysetDigest,
     ...(relayImage === null ? {} : { expectedRelayImage: relayImage }),
+    ...(requireStackTransparency ? { requireStackTransparency: true } : {}),
     ...(outerExpanded === null
       ? {}
       : {
@@ -693,11 +773,15 @@ async function checkPeer(
   // suppress the inner response_stack_digest skip because step 6 compares outer and inner digests directly.
   for (const check of inner.checks) if (check.id !== "response_stack_digest") checks.push({ ...check, id: `${id}:${check.id}` });
   summary.stack = inner.stack;
+  innerPartialReason = inner.partialReason;
   const document = inner.receiptId === null ? null : receipt;
-  if (document === null || !inner.ok) return finish();
+  if (document === null || inner.verdict === "fail") return finish();
+  if (inner.checks.some((check) => check.id === "receipt_version" && check.status === "unsupported")) return finish();
 
   // 5. peer.entry names this outer receipt.
-  const events = get(document, "event_log") as readonly Json[];
+  const rawEvents = get(document, "event_log");
+  if (!Array.isArray(rawEvents)) return finish();
+  const events = rawEvents as readonly Json[];
   const entry = findEvent(events, EVENT_PEER_ENTRY);
   const outerDigest = get(options.outer, "workload_keyset_digest");
   const outerId = get(options.outer, "receipt_id");

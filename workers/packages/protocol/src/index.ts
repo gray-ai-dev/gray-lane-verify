@@ -185,6 +185,7 @@ export {
   scrubNative,
   toolCallIdInner,
   translateRequest,
+  translateRequestV2,
   translateResponse,
 } from "./translate/index.ts";
 export { applyOutputCapV1, translateRequestV1, type TranslatedRequestV1 } from "./translate-v1/index.ts";

@@ -4,7 +4,7 @@
  * (crates/gray-protocol/src/prompt.rs). The input bound a request is held for counts and hashes
  * these units (src/reservation.ts).
  */
-import { sha256 } from "@noble/hashes/sha2";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { type Json, type JsonObject, asStr, compareUtf8, get, isArray, isObject, toJsonString } from "@gray/json";
 import type { Protocol } from "./types.ts";
 import { type Counting, type UnitMedia, scan, scanFields } from "./images.ts";
@@ -340,10 +340,19 @@ export function promptBlocks(protocol: Protocol, body: Json): PromptBlock[] {
       break;
     }
     case "gemini": {
+      const pushSystem = (place: Json, content: Json | undefined): void => {
+        if (isObject(content) && Object.hasOwn(content, "parts")) push(place, get(content, "parts"), "text");
+        else push(place, content, "text");
+      };
       const system = geminiField(body, "systemInstruction");
-      const content = system.error === undefined ? system.value : undefined;
-      if (isObject(content) && Object.hasOwn(content, "parts")) push("system", get(content, "parts"), "text");
-      else push("system", content, "text");
+      if (system.error === undefined) {
+        pushSystem("system", system.value);
+      } else {
+        // U-001 defense in depth: if both camelCase and snake_case aliases are present, count
+        // both so hold sizing never collapses to zero even when called independently of parseRequest.
+        pushSystem("system", get(body, "systemInstruction"));
+        pushSystem("system_instruction", get(body, "system_instruction"));
+      }
       push("tools", get(body, "tools"), "text");
       items("contents").forEach((entry, index) => {
         const place: Json = ["content", BigInt(index), role(entry)];

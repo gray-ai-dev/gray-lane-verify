@@ -12,7 +12,7 @@
  */
 import { type Json, type JsonObject, isArray, isObject } from "@gray/json";
 import { type Protocol, isGeneration } from "../types.ts";
-import { decodeRequest } from "./decode.ts";
+import { type DecodeOptions, decodeRequest } from "./decode.ts";
 import { encodeRequest } from "./encode.ts";
 import { Refusal, TRANSLATION_CODES } from "./refusal.ts";
 import { type ResponseContext, decodeResponse, mintedReasoningId, renderResponse } from "./response.ts";
@@ -78,14 +78,9 @@ export interface TranslatedRequest {
   readonly streamUsage: boolean;
 }
 
-/**
- * Decodes `body` as a protocol `from` request and encodes it for `to`. `pathModel` is the model
- * named by a Gemini URL. `stream` is the client's stream mode as the gateway resolved it (a Gemini
- * client states it in the URL, the others in the body); it decides the upstream stream mode.
- */
-export function translateRequest(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean): TranslatedRequest {
+function runTranslateRequest(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean, options?: DecodeOptions): TranslatedRequest {
   if (from === to || !isGeneration(from) || !isGeneration(to)) throw new Refusal(TRANSLATION_CODES.FEATURE, "protocol");
-  const request = decodeRequest(from, body, pathModel);
+  const request = decodeRequest(from, body, pathModel, options);
   request.stream = stream;
   const encoded = encodeRequest(to, request);
   return {
@@ -94,6 +89,23 @@ export function translateRequest(from: Protocol, to: Protocol, body: Json, pathM
     outputCap: request.maxTokens,
     streamUsage: request.streamUsage,
   };
+}
+
+/**
+ * Decodes `body` as a protocol `from` request and encodes it for `to`. `pathModel` is the model
+ * named by a Gemini URL. `stream` is the client's stream mode as the gateway resolved it (a Gemini
+ * client states it in the URL, the others in the body); it decides the upstream stream mode.
+ */
+export function translateRequest(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean): TranslatedRequest {
+  return runTranslateRequest(from, to, body, pathModel, stream);
+}
+
+/**
+ * `gray-lane-translation-v2`'s `translateRequest`, frozen before Responses top-level
+ * `client_metadata` was accepted in `gray-lane-translation-v3`.
+ */
+export function translateRequestV2(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean): TranslatedRequest {
+  return runTranslateRequest(from, to, body, pathModel, stream, { acceptClientMetadata: false });
 }
 
 /** Checks that a client request can be decoded at all, independently of any target: refusals that hold for every target surface before routing. */

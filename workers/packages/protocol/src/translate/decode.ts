@@ -125,8 +125,16 @@ function detail(v: Json | undefined, req: Request): void {
   if (d !== undefined && d !== "auto") req.dropped.add("image_detail");
 }
 
+export interface DecodeOptions {
+  /**
+   * Accept top-level `client_metadata` on Responses requests (`gray-lane-translation-v3`, live).
+   * `false` keeps `gray-lane-translation-v2` frozen so it continues to refuse `client_metadata`.
+   */
+  readonly acceptClientMetadata?: boolean;
+}
+
 /** `request`: decodes a client request of `protocol` into the IR, or throws a Refusal. */
-export function decodeRequest(protocol: Protocol, body: Json, pathModel: string | undefined): Request {
+export function decodeRequest(protocol: Protocol, body: Json, pathModel: string | undefined, options?: DecodeOptions): Request {
   const o = obj(body, "body");
   let model: string;
   const m = present(get(o, "model"));
@@ -143,7 +151,7 @@ export function decodeRequest(protocol: Protocol, body: Json, pathModel: string 
       chat(o, req);
       break;
     case "open_ai_responses":
-      responses(o, req);
+      responses(o, req, options?.acceptClientMetadata ?? true);
       break;
     case "anthropic_messages":
       anthropic(o, req);
@@ -520,7 +528,7 @@ const RESPONSES_BUILTIN_ITEMS: readonly string[] = [
   "custom_tool_call_output",
 ];
 
-function responses(o: JsonObject, req: Request): void {
+function responses(o: JsonObject, req: Request, acceptClientMetadata: boolean): void {
   for (const [k, value] of members(o)) {
     const v = present(value);
     switch (k) {
@@ -530,6 +538,9 @@ function responses(o: JsonObject, req: Request): void {
       case "metadata":
       case "user":
       case "safety_identifier":
+        break;
+      case "client_metadata":
+        if (v !== undefined && !acceptClientMetadata) throw feature(k);
         break;
       case "stream":
         req.stream = boolean(v, k) ?? false;
