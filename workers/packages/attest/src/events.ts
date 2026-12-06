@@ -97,13 +97,13 @@ export type TranslatedApi = (typeof TRANSLATED_APIS)[number];
 
 /**
  * The published translations a `request.translated` may name (`declared_in`): the translation code and the ops it allows
- * on a translated body (@gray/lane `GRAY_LANE_TRANSLATION_V1`, `GRAY_LANE_TRANSLATION_V2`, `GRAY_LANE_TRANSLATION_V3`).
+ * on a translated body (@gray/lane `GRAY_LANE_TRANSLATION_V1` through `GRAY_LANE_TRANSLATION_V4`).
  * Each id is one translation's output, which never changes: the entry chooses via `@gray/lane`
- * `translationPolicyForRequest` (`v2` by default, `v3` only when a Responses request carries top-level
- * `client_metadata`), and a verifier replays a receipt with the one it names and fails one that names an id it does not
- * carry.
+ * `translationPolicyForRequest` (`v2` by default, `v3` for Responses requests with top-level `client_metadata`, `v4`
+ * for Gemini requests carrying `role: "model"` `functionResponse`-only turns), and a verifier replays a receipt with
+ * the one it names and fails one that names an id it does not carry.
  */
-export const TRANSLATION_POLICIES = Object.freeze(["gray-lane-translation-v1", "gray-lane-translation-v2", "gray-lane-translation-v3"] as const);
+export const TRANSLATION_POLICIES = Object.freeze(["gray-lane-translation-v1", "gray-lane-translation-v2", "gray-lane-translation-v3", "gray-lane-translation-v4"] as const);
 
 export type TranslationPolicyId = (typeof TRANSLATION_POLICIES)[number];
 

@@ -71,8 +71,11 @@
  * the replay of @gray/lane `replayTranslated`, the code the gateway runs: the `request.modified` ops before the event
  * (gray-lane-rewrites-v1, on the customer's body in its API), the translation the event names, then the ops after it
  * (declared in that translation's own policy, on the translated body). The event names its translation by id
- * (`declared_in`): `gray-lane-translation-v2` (signed by default for requests without Responses `client_metadata`),
- * `gray-lane-translation-v3` (signed only for Responses requests carrying top-level `client_metadata`), or
+ * (`declared_in`): `gray-lane-translation-v2` (signed by default for requests using neither v3 nor v4 additions),
+ * `gray-lane-translation-v3` (signed for Responses requests carrying top-level `client_metadata` without v4 features),
+ * `gray-lane-translation-v4` (signed for Gemini requests carrying `role: "model"` `functionResponse`-only turns or
+ * Responses requests using `namespace` tools, offline `web_search` with `external_web_access: false`, or function
+ * `defer_loading: false`), or
  * `gray-lane-translation-v1` (signed by earlier entries), each replayed with its own frozen rules. A receipt is
  * replayed under the translation it names and no other.
  * The forwarded hash must be that replay's, the event's `from` the
