@@ -206,6 +206,8 @@ export interface FetchCollateralOptions {
   readonly sleep?: (ms: number) => Promise<void>;
   /** Custom HTTP transport hook for deterministic unit tests. */
   readonly httpGet?: CollateralHttpGet;
+  /** Optional AbortSignal to cancel in-flight collateral requests and retry waits. */
+  readonly signal?: AbortSignal;
 }
 
 /** Cache lookup key for one FMSPC/CA/TEE collateral bundle from a specific PCCS origin. */
@@ -729,6 +731,7 @@ export async function fetchCollateralOwned(
   const baseUrl = normalizePccsBaseUrl(pccsUrl);
   const netOpts = {
     ...(options.ca === undefined ? {} : { ca: options.ca }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
     timeoutMs: options.timeoutMs ?? COLLATERAL_REQUEST_TIMEOUT_MS,
     maxBytes: options.maxBytes ?? COLLATERAL_MAX_BYTES,
     retryWaitsMs: options.retryWaitsMs ?? COLLATERAL_RETRY_WAITS_MS,
@@ -789,6 +792,7 @@ export async function fetchCollateralForFmspcOwned(
   const baseUrl = normalizePccsBaseUrl(rawPccsUrl);
   const baseNetOpts = {
     ...(options.ca === undefined ? {} : { ca: options.ca }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
     timeoutMs: options.timeoutMs ?? COLLATERAL_REQUEST_TIMEOUT_MS,
     maxBytes: options.maxBytes ?? COLLATERAL_MAX_BYTES,
     retryWaitsMs: options.retryWaitsMs ?? COLLATERAL_RETRY_WAITS_MS,
@@ -804,7 +808,8 @@ export async function fetchCollateralForFmspcOwned(
 
   // Abort sibling sockets immediately on the first failure so stalled peers never hold CLI exit open.
   const parallelAbort = new AbortController();
-  const parallelOpts = { ...baseNetOpts, signal: parallelAbort.signal };
+  const parallelSignal = options.signal ? AbortSignal.any([options.signal, parallelAbort.signal]) : parallelAbort.signal;
+  const parallelOpts = { ...baseNetOpts, signal: parallelSignal };
   const abortOnFail = <T>(p: Promise<T>): Promise<T> => p.catch((error) => {
     parallelAbort.abort();
     throw error;
@@ -832,7 +837,8 @@ export async function fetchCollateralForFmspcOwned(
       if (/^[0-9a-fA-F]+$/.test(hexStr) && hexStr.length % 2 === 0 && hexStr.length > 0) {
         rootCaCrl = Buffer.from(hexStr, "hex");
       }
-    } catch {
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
       // Fall back to the pinned Intel Root CA certificate's CRL distribution point.
     }
   }

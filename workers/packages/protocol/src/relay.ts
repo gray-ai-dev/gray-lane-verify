@@ -6,11 +6,18 @@
  * `relay` holds the decoding and billing half to Rust's output; the splitter is also held to the
  * gateway's own frame tests (test/relay.test.ts).
  */
-import { type Json, asStr, asU64, at, get, isArray, isObject } from "@gray/json";
+import { type Json, type JsonObject, asStr, asU64, at, get, isArray, isObject, toJsonString } from "@gray/json";
 import { SSE_BUFFER_KEEP_BYTES } from "./sse.ts";
 import { isKeepAlive } from "./stream.ts";
+import { utf8Length } from "./text.ts";
+import { buildNativeUsageObject, tokensFromUtf8Bytes } from "./token-count.ts";
 import type { CanonicalEvent, Protocol, Usage } from "./types.ts";
-import { type BilledUsage, billedTokens, completeUsage, finalUsageMissingReason, missingUsageReason } from "./usage.ts";
+import { type BilledTokens, type BilledUsage, billedTokens, completeUsage, finalUsageMissingReason, missingUsageReason } from "./usage.ts";
+export {
+  disconnectSettlementDecision,
+  type DisconnectSettlementAction,
+  type DisconnectSettlementInput,
+} from "./disconnect-settlement.ts";
 
 const CR = 0x0d;
 const LF = 0x0a;
@@ -37,9 +44,14 @@ export class SseFrames {
     if (chunk.length === 0) return;
     if (this.end + chunk.length > this.bytes.length) {
       const length = this.end - this.start;
-      const next = new Uint8Array(Math.max(length + chunk.length, this.bytes.length * 2, 256));
-      next.set(this.bytes.subarray(this.start, this.end), 0);
-      this.bytes = next;
+      const needed = length + chunk.length;
+      if (needed <= this.bytes.length) {
+        if (length > 0) this.bytes.copyWithin(0, this.start, this.end);
+      } else {
+        const next = new Uint8Array(Math.max(needed, this.bytes.length * 2, 256));
+        if (length > 0) next.set(this.bytes.subarray(this.start, this.end), 0);
+        this.bytes = next;
+      }
       this.start = 0;
       this.end = length;
     }
@@ -66,13 +78,13 @@ export class SseFrames {
     return this.bytes.slice(this.start, this.end);
   }
 
-  /** Zero-copy prefix view of up to `maxBytes` bytes of the partial frame currently buffered. */
+  /** Zero-copy prefix view of up to `maxBytes` bytes of the partial frame currently buffered (valid until the next `push` or `nextFrame`). */
   peek(maxBytes: number): Uint8Array {
     const len = Math.min(this.end - this.start, Math.max(0, maxBytes));
     return this.bytes.subarray(this.start, this.start + len);
   }
 
-  /** Zero-copy suffix view of up to `maxBytes` bytes of the partial frame currently buffered. */
+  /** Zero-copy suffix view of up to `maxBytes` bytes of the partial frame currently buffered (valid until the next `push` or `nextFrame`). */
   peekTail(maxBytes: number): Uint8Array {
     const len = Math.min(this.end - this.start, Math.max(0, maxBytes));
     return this.bytes.subarray(this.end - len, this.end);
@@ -90,6 +102,13 @@ export class SseFrames {
       this.start = 0;
       this.end = 0;
       if (this.bytes.length > SSE_BUFFER_KEEP_BYTES) this.bytes = new Uint8Array(0);
+    } else if (this.bytes.length > SSE_BUFFER_KEEP_BYTES && this.end - this.start <= SSE_BUFFER_KEEP_BYTES / 2) {
+      const length = this.end - this.start;
+      const next = new Uint8Array(Math.max(length, 256));
+      next.set(this.bytes.subarray(this.start, this.end), 0);
+      this.bytes = next;
+      this.start = 0;
+      this.end = length;
     }
     return frame;
   }
@@ -206,14 +225,161 @@ export function carriesFinalUsage(protocol: Protocol, sawFinish: boolean, payloa
 }
 
 /**
- * What a relay learns about a stream's end from the events it decoded, frame by frame, in order:
- * whether a terminal event and the final usage were seen (the `saw_finish` and `final_usage_seen`
- * fields of the gateway's `Admission`).
+ * Produced token usage assembled for server-side partial billing when a client disconnects while an
+ * active upstream is still generating past the drain window (CASE-05).
+ *
+ * - `tokens` and `rawUsage` satisfy `@gray/protocol` `billedTokens` and `@gray/ledger-keys`
+ *   `generationTokenCounters` across all four generation protocols.
+ * - `inputSource` / `outputSource` record whether each side came from upstream-reported counters
+ *   (`"upstream"`) or deterministic UTF-8 token counting on parsed request/output content (`"counted"`).
+ */
+export interface PartialProducedUsage {
+  readonly tokens: BilledTokens<bigint>;
+  readonly rawUsage: JsonObject;
+  readonly reportedTier: string | null;
+  readonly inputSource: "upstream" | "counted";
+  readonly outputSource: "upstream" | "counted";
+  /**
+   * Uncapped cumulative output token count reported mid-stream by the upstream (if any), kept so
+   * `checkOutputLimit` rejects an upstream that reports output above the request's cap even after
+   * the billed count is capped to `min(upstreamOutput, outputUtf8Bytes)`.
+   */
+  readonly rawUpstreamOutputTokens: bigint | null;
+}
+
+interface UpstreamInputSnapshot {
+  readonly tokens: BilledTokens<bigint>;
+  readonly reportedTier: string | null;
+}
+
+/**
+ * Extracts authoritative input/cache usage from an Anthropic `message_start` payload.
+ * Always normalizes `output` to `0n` because Anthropic's `message_start` reports a placeholder
+ * `output_tokens: 1` before generation starts.
+ */
+export function extractAnthropicMessageStartInputUsage(payload: Json): PartialProducedUsage | null {
+  if (!isObject(payload) || get(payload, "type") !== "message_start") return null;
+  const message = get(payload, "message");
+  if (!isObject(message)) return null;
+  const usage = get(message, "usage");
+  if (!isObject(usage)) return null;
+  const inputTokens = asU64(get(usage, "input_tokens"));
+  if (inputTokens === undefined) return null;
+
+  const normalized: JsonObject = {
+    input_tokens: inputTokens,
+    output_tokens: 0n,
+  };
+
+  const optionalCounter = (name: "cache_creation_input_tokens" | "cache_read_input_tokens"): boolean => {
+    const raw = get(usage, name);
+    if (raw === undefined || raw === null) return true;
+    const count = asU64(raw);
+    if (count === undefined) return false;
+    normalized[name] = count;
+    return true;
+  };
+  if (!optionalCounter("cache_creation_input_tokens")) return null;
+  if (!optionalCounter("cache_read_input_tokens")) return null;
+
+  const split = get(usage, "cache_creation");
+  if (split !== undefined && split !== null) {
+    if (!isObject(split)) return null;
+    const splitObj: JsonObject = {};
+    for (const key of ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] as const) {
+      const raw = get(split, key);
+      if (raw === undefined || raw === null) continue;
+      const count = asU64(raw);
+      if (count === undefined) return null;
+      splitObj[key] = count;
+    }
+    if (Object.keys(splitObj).length > 0) normalized.cache_creation = splitObj;
+  }
+
+  const billed = billedTokens("anthropic_messages", normalized);
+  if (billed.kind !== "billed" || billed.tokens.input <= 0n) return null;
+
+  const reportedTier = asStr(get(usage, "speed")) ?? asStr(get(message, "speed")) ?? null;
+  return {
+    tokens: { ...billed.tokens, output: 0n },
+    rawUsage: normalized,
+    reportedTier,
+    inputSource: "upstream",
+    outputSource: "counted",
+    rawUpstreamOutputTokens: null,
+  };
+}
+
+const MAX_TRACKED_TOOL_CALL_INDICES = 4_096;
+const MAX_INLINE_REASONING_ID_LENGTH = 64;
+const FNV32_PRIME = 0x01000193;
+
+function nonWhitespacePayload(text: string): { readonly stripped: string; readonly bytes: number } {
+  const stripped = text.replace(/\s+/g, "");
+  return stripped.length === 0 ? { stripped: "", bytes: 0 } : { stripped, bytes: utf8Length(stripped) };
+}
+
+function nonWhitespaceUtf8Length(text: string): number {
+  return nonWhitespacePayload(text).bytes;
+}
+
+/**
+ * Fast, allocation-free, fixed-size 128-bit digest + UTF-8 byte length (~38 ASCII chars) for
+ * deduplicating opaque encrypted/redacted reasoning strings without retaining multi-KiB ciphertext
+ * in the `StreamObserver` heap.
+ */
+function encryptedReasoningDigest(normalized: string, utf8Bytes: number): string {
+  let h0 = 0x811c9dc5;
+  let h1 = 0x9e3779b9;
+  let h2 = 0x85ebca6b;
+  let h3 = 0xc2b2ae35;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized.charCodeAt(i);
+    h0 = Math.imul(h0 ^ ch, FNV32_PRIME);
+    h1 = Math.imul(h1 ^ (ch + (i & 0xff) + 1), FNV32_PRIME);
+    h2 = Math.imul(h2 ^ ((ch << 5) ^ (i & 0xffff)), FNV32_PRIME);
+    h3 = Math.imul(h3 ^ (ch + ((i >>> 8) & 0xff) + 17), FNV32_PRIME);
+  }
+  return `${(h0 >>> 0).toString(16).padStart(8, "0")}${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}${(h3 >>> 0).toString(16).padStart(8, "0")}:${utf8Bytes}`;
+}
+
+/**
+ * Whether `protocol` defines cumulative mid-stream output usage on non-terminal streamed events
+ * (CASE-05 T3):
+ * - `gemini`: YES (`usageMetadata.candidatesTokenCount` + `thoughtsTokenCount` on streamed chunks).
+ * - `anthropic_messages`: NO (`message_start` carries upfront input/cache and a placeholder output
+ *   count; `message_delta` is the terminal usage event, not a cumulative mid-stream counter).
+ * - `open_ai_chat`: NO (`usage` is defined only on the final trailing chunk after `finish_reason`).
+ * - `open_ai_responses`: NO (`response.usage` is defined only on `response.completed` / `response.incomplete`).
+ *
+ * Mid-stream upstream output counters are trusted ONLY for protocols returning `true`; all other
+ * protocols bill partial output via `floor(outputUtf8Bytes / 7)`.
+ */
+export function protocolDefinesCumulativeMidStreamOutput(protocol: Protocol): boolean {
+  return protocol === "gemini";
+}
+
+/**
+ * What a relay learns about a stream from the events it decoded, frame by frame, in order:
+ * - whether a terminal event and the final usage were seen (`sawFinish`, `finalUsageSeen`),
+ * - any authoritative upfront/cumulative usage defined by the protocol (`anthropic_messages`
+ *   `message_start` input/cache, `gemini` `usageMetadata`), and
+ * - exact UTF-8 byte counts (total and non-whitespace) of parsed output deltas actually received
+ *   from the upstream (O(1) heap, excluding SSE framing and keep-alives) for output-byte-only
+ *   liveness and server-side partial billing on active early disconnect.
  */
 export class StreamObserver {
   readonly protocol: Protocol;
   private finish = false;
   private finalUsage = false;
+  private upstreamInput: UpstreamInputSnapshot | null = null;
+  private upstreamOutput: bigint | null = null;
+  private outputUtf8Bytes = 0n;
+  private nonWhitespaceOutputUtf8Bytes = 0n;
+  private encryptedReasoningLivenessBytes = 0n;
+  private readonly seenEncryptedReasoningLengths = new Map<string, number>();
+  private readonly streamedToolNames = new Set<bigint>();
+  private readonly streamedToolArgs = new Set<bigint>();
 
   constructor(protocol: Protocol) {
     this.protocol = protocol;
@@ -223,7 +389,172 @@ export class StreamObserver {
   observe(events: readonly CanonicalEvent[]): void {
     this.finish ||= events.some(isTerminalEvent);
     for (const event of events) {
-      if (event.type === "native") this.finalUsage ||= carriesFinalUsage(this.protocol, this.finish, event.payload);
+      switch (event.type) {
+        case "text_delta":
+        case "reasoning_delta":
+          this.outputUtf8Bytes += BigInt(utf8Length(event.text));
+          this.nonWhitespaceOutputUtf8Bytes += BigInt(nonWhitespaceUtf8Length(event.text));
+          break;
+        case "tool_call_delta":
+          if (event.name !== null && event.name.length > 0 && !this.streamedToolNames.has(event.index)) {
+            this.outputUtf8Bytes += BigInt(utf8Length(event.name));
+            this.nonWhitespaceOutputUtf8Bytes += BigInt(nonWhitespaceUtf8Length(event.name));
+            if (this.streamedToolNames.size < MAX_TRACKED_TOOL_CALL_INDICES) this.streamedToolNames.add(event.index);
+          }
+          if (event.arguments.length > 0) {
+            this.outputUtf8Bytes += BigInt(utf8Length(event.arguments));
+            this.nonWhitespaceOutputUtf8Bytes += BigInt(nonWhitespaceUtf8Length(event.arguments));
+            if (this.streamedToolArgs.size < MAX_TRACKED_TOOL_CALL_INDICES) this.streamedToolArgs.add(event.index);
+          }
+          break;
+        case "tool_call_complete":
+          if (event.name !== null && event.name.length > 0 && !this.streamedToolNames.has(event.index)) {
+            this.outputUtf8Bytes += BigInt(utf8Length(event.name));
+            this.nonWhitespaceOutputUtf8Bytes += BigInt(nonWhitespaceUtf8Length(event.name));
+            if (this.streamedToolNames.size < MAX_TRACKED_TOOL_CALL_INDICES) this.streamedToolNames.add(event.index);
+          }
+          if (!this.streamedToolArgs.has(event.index)) {
+            const rawArgs = toJsonString(event.arguments);
+            this.outputUtf8Bytes += BigInt(utf8Length(rawArgs));
+            this.nonWhitespaceOutputUtf8Bytes += BigInt(nonWhitespaceUtf8Length(rawArgs));
+            if (this.streamedToolArgs.size < MAX_TRACKED_TOOL_CALL_INDICES) this.streamedToolArgs.add(event.index);
+          }
+          break;
+        case "native":
+          this.finalUsage ||= carriesFinalUsage(this.protocol, this.finish, event.payload);
+          this.observeNativeUsage(event.payload);
+          this.observeEncryptedReasoningLiveness(event.payload);
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  private observeNativeUsage(payload: Json): void {
+    switch (this.protocol) {
+      case "anthropic_messages": {
+        // Anthropic defines upfront input/cache usage on `message_start` only; output is not
+        // cumulative mid-stream (partial output uses `floor(outputUtf8Bytes / 7)`).
+        if (this.upstreamInput === null) {
+          const started = extractAnthropicMessageStartInputUsage(payload);
+          if (started !== null) {
+            this.upstreamInput = { tokens: started.tokens, reportedTier: started.reportedTier };
+          }
+        }
+        break;
+      }
+      case "gemini": {
+        // Gemini is the only generation protocol whose spec defines cumulative mid-stream `usageMetadata`.
+        const meta = at(payload, "usageMetadata");
+        if (!isObject(meta)) break;
+        const billed = billedTokens("gemini", meta);
+        if (billed.kind !== "billed") break;
+        if (billed.tokens.input > 0n) {
+          this.upstreamInput = { tokens: { ...billed.tokens, output: 0n }, reportedTier: null };
+        }
+        if (billed.tokens.output > 0n && (this.upstreamOutput === null || billed.tokens.output > this.upstreamOutput)) {
+          this.upstreamOutput = billed.tokens.output;
+        }
+        break;
+      }
+      case "open_ai_chat":
+      case "open_ai_responses":
+      default:
+        // OpenAI Chat and Responses define usage only on terminal events; ignore any non-standard
+        // mid-stream usage counters so partial billing relies on counted visible input + floor(bytes / 7).
+        break;
+    }
+  }
+
+  /**
+   * Tracks opaque/encrypted reasoning events carried only on `native` payloads as upstream output
+   * liveness (Z26) without inflating plaintext `outputUtf8Bytes` with ciphertext overhead:
+   * - OpenAI Responses: `response.output_item.added` / `response.output_item.done` with
+   *   `item.type === "reasoning"` and non-whitespace `item.encrypted_content`.
+   * - Anthropic Messages: `content_block_start` with `content_block.type === "redacted_thinking"`
+   *   and non-whitespace `content_block.data`.
+   * - Gemini: `candidates[].content.parts[]` with non-whitespace `thoughtSignature` (matching
+   *   `parseGemini` in `stream.ts`, which emits `reasoning_signature` with or without `thought: true`).
+   *
+   * Keys are fixed-size (bounded IDs or 128-bit digests of the whitespace-normalized ciphertext) so
+   * `StreamObserver` memory stays O(1) bounded, anonymous replays collide on the same key, and map
+   * saturation past `MAX_TRACKED_TOOL_CALL_INDICES` fails closed without advancing liveness.
+   */
+  private observeEncryptedReasoningLiveness(payload: Json): void {
+    if (!isObject(payload)) return;
+    const recordItem = (key: string, bytes: number): void => {
+      if (bytes <= 0) return;
+      const prev = this.seenEncryptedReasoningLengths.get(key);
+      if (prev === undefined) {
+        if (this.seenEncryptedReasoningLengths.size >= MAX_TRACKED_TOOL_CALL_INDICES) return;
+        this.seenEncryptedReasoningLengths.set(key, bytes);
+        this.encryptedReasoningLivenessBytes += BigInt(bytes);
+        return;
+      }
+      if (bytes <= prev) return;
+      this.seenEncryptedReasoningLengths.set(key, bytes);
+      this.encryptedReasoningLivenessBytes += BigInt(bytes - prev);
+    };
+    switch (this.protocol) {
+      case "open_ai_responses": {
+        const typ = asStr(get(payload, "type"));
+        if (typ !== "response.output_item.added" && typ !== "response.output_item.done") break;
+        const item = get(payload, "item");
+        if (!isObject(item) || asStr(get(item, "type")) !== "reasoning") break;
+        const encrypted = asStr(get(item, "encrypted_content"));
+        if (encrypted === undefined) break;
+        const { stripped, bytes } = nonWhitespacePayload(encrypted);
+        if (bytes === 0) break;
+        const itemId = asStr(get(item, "id"));
+        const outIdx = asU64(get(payload, "output_index"));
+        const key =
+          itemId !== undefined && itemId.length > 0
+            ? itemId.length <= MAX_INLINE_REASONING_ID_LENGTH
+              ? `id:${itemId}`
+              : `idh:${encryptedReasoningDigest(itemId, utf8Length(itemId))}`
+            : outIdx !== undefined
+              ? `idx:${outIdx}`
+              : `anon:resp:${encryptedReasoningDigest(stripped, bytes)}`;
+        recordItem(key, bytes);
+        break;
+      }
+      case "anthropic_messages": {
+        if (asStr(get(payload, "type")) !== "content_block_start") break;
+        const block = get(payload, "content_block");
+        if (!isObject(block) || asStr(get(block, "type")) !== "redacted_thinking") break;
+        const data = asStr(get(block, "data"));
+        if (data === undefined) break;
+        const { stripped, bytes } = nonWhitespacePayload(data);
+        if (bytes === 0) break;
+        const idx = asU64(get(payload, "index"));
+        recordItem(idx !== undefined ? `block:${idx}` : `anon:anth:${encryptedReasoningDigest(stripped, bytes)}`, bytes);
+        break;
+      }
+      case "gemini": {
+        const candidates = get(payload, "candidates");
+        if (!isArray(candidates)) break;
+        for (let ci = 0; ci < candidates.length; ci += 1) {
+          const cand = candidates[ci];
+          if (!isObject(cand)) continue;
+          const content = get(cand, "content");
+          if (!isObject(content)) continue;
+          const parts = get(content, "parts");
+          if (!isArray(parts)) continue;
+          for (let pi = 0; pi < parts.length; pi += 1) {
+            const part = parts[pi];
+            if (!isObject(part)) continue;
+            const sig = asStr(get(part, "thoughtSignature"));
+            if (sig === undefined) continue;
+            const { stripped, bytes } = nonWhitespacePayload(sig);
+            if (bytes === 0) continue;
+            recordItem(`gem:${ci}:${encryptedReasoningDigest(stripped, bytes)}`, bytes);
+          }
+        }
+        break;
+      }
+      default:
+        break;
     }
   }
 
@@ -233,6 +564,100 @@ export class StreamObserver {
 
   get finalUsageSeen(): boolean {
     return this.finalUsage;
+  }
+
+  /** Total UTF-8 bytes of parsed output content deltas received from the upstream so far. */
+  get producedOutputUtf8Bytes(): bigint {
+    return this.outputUtf8Bytes;
+  }
+
+  /**
+   * Total UTF-8 bytes of non-whitespace parsed output content deltas received from the upstream so far.
+   */
+  get producedNonWhitespaceOutputUtf8Bytes(): bigint {
+    return this.nonWhitespaceOutputUtf8Bytes;
+  }
+
+  /**
+   * Total live output progress bytes for post-disconnect upstream liveness (CASE-05 T3 + Z26):
+   * non-whitespace parsed output deltas plus encrypted/redacted reasoning payloads. Empty deltas,
+   * whitespace-only chunks, role-only chunks, keep-alives, and counter-only chunks never advance this.
+   */
+  get liveOutputProgressBytes(): bigint {
+    return this.nonWhitespaceOutputUtf8Bytes + this.encryptedReasoningLivenessBytes;
+  }
+
+  /** Largest cumulative output token count reported mid-stream (Gemini only), or null. */
+  get upstreamOutputTokens(): bigint | null {
+    return this.upstreamOutput;
+  }
+
+  /**
+   * Builds partial produced usage (input + output) for server-side billing when an active direct
+   * stream is cut at drain expiry.
+   *
+   * - Protocol-defined upfront/cumulative input/cache counters (`anthropic_messages` `message_start`,
+   *   `gemini` `usageMetadata`) are used when observed; otherwise `fallbackInputTokens` (counted from
+   *   visible `CanonicalRequest` bytes, or 0 for `>4 MiB` Tier B/C bodies and hidden
+   *   `previous_response_id` prior context) is placed in `cache_read` so unreported input bills at
+   *   `min(input, cacheRead)`.
+   * - Mid-stream upstream output counters are trusted ONLY on protocols that define cumulative
+   *   mid-stream usage (`gemini`), capped at `min(upstreamOutput, outputUtf8Bytes)`; all other
+   *   protocols bill `floor(outputUtf8Bytes / 7)`.
+   * - Returns `null` when neither input nor output tokens are positive.
+   */
+  partialProducedUsage(fallbackInputTokens?: bigint | null): PartialProducedUsage | null {
+    const inputSource: "upstream" | "counted" = this.upstreamInput !== null ? "upstream" : "counted";
+    const countedInput =
+      fallbackInputTokens !== undefined && fallbackInputTokens !== null && fallbackInputTokens > 0n ? fallbackInputTokens : 0n;
+    const baseInput: BilledTokens<bigint> =
+      this.upstreamInput !== null
+        ? this.upstreamInput.tokens
+        : {
+            input: countedInput,
+            output: 0n,
+            // Unknown cached/uncached split on unreported input: bill at min(input, cacheRead).
+            cache_read: countedInput,
+            cache_write: 0n,
+            cache_write_1h: 0n,
+          };
+    const reportedTier = this.upstreamInput?.reportedTier ?? null;
+
+    const trustMidStreamOutput = protocolDefinesCumulativeMidStreamOutput(this.protocol);
+    const rawUpstreamOutputTokens = trustMidStreamOutput ? this.upstreamOutput : null;
+    let outputSource: "upstream" | "counted";
+    let output: bigint;
+    if (trustMidStreamOutput && this.upstreamOutput !== null) {
+      // S1/T3: cap cumulative mid-stream counter at observed UTF-8 output bytes (<= 1 token/byte).
+      const localUpperBound = this.outputUtf8Bytes;
+      if (this.upstreamOutput <= localUpperBound) {
+        output = this.upstreamOutput;
+        outputSource = "upstream";
+      } else {
+        output = localUpperBound;
+        outputSource = "counted";
+      }
+    } else {
+      output = tokensFromUtf8Bytes(this.outputUtf8Bytes);
+      outputSource = "counted";
+    }
+
+    const combined: BilledTokens<bigint> = { ...baseInput, output };
+    if (combined.input <= 0n && combined.output <= 0n) return null;
+
+    const rawUsage = buildNativeUsageObject(this.protocol, combined);
+    if (rawUsage === null) return null;
+    const verified = billedTokens(this.protocol, rawUsage);
+    if (verified.kind !== "billed") return null;
+
+    return {
+      tokens: verified.tokens,
+      rawUsage,
+      reportedTier,
+      inputSource,
+      outputSource,
+      rawUpstreamOutputTokens,
+    };
   }
 }
 
@@ -300,15 +725,25 @@ function outputOverBound(protocol: Protocol, usage: Usage, rawUsage: Json, bound
   return undefined;
 }
 
+/**
+ * Checks `outputTokens` against the request's `(max_output_tokens + allowance) * candidates` cap
+ * (shared by `streamSettlement`, `bufferedSettlement`, and early-disconnect partial settlement).
+ */
+export function checkOutputLimit(outputTokens: bigint, limit: OutputLimit): { readonly kind: "output_over_limit"; readonly reason: string } | null {
+  const bound = outputBound(limit);
+  if (bound === undefined || outputTokens <= bound) return null;
+  return {
+    kind: "output_over_limit",
+    reason: `${outputTokens} output tokens reported, above the ${bound} the request allowed: ${limit.maxOutputTokens} per answer plus the route's output allowance of ${limit.allowance}, for ${limit.candidateCount} answer(s)`,
+  };
+}
+
 function finish(protocol: Protocol, stream: StreamObserver | undefined, usage: Usage, rawUsage: Json, limit: OutputLimit): Settlement {
   if (stream !== undefined && !stream.finalUsageSeen) return { kind: "missing", reason: finalUsageMissingReason(protocol, rawUsage) };
   const bound = outputBound(limit);
   const over = bound === undefined ? undefined : outputOverBound(protocol, usage, rawUsage, bound);
   if (over !== undefined && bound !== undefined) {
-    return {
-      kind: "output_over_limit",
-      reason: `${over} output tokens reported, above the ${bound} the request allowed: ${limit.maxOutputTokens} per answer plus the route's output allowance of ${limit.allowance}, for ${limit.candidateCount} answer(s)`,
-    };
+    return checkOutputLimit(over, limit)!;
   }
   const billed = billedTokens(protocol, rawUsage);
   // A usage without a counter it is billed on says which (inference.rs `FinishError::of_counters`).

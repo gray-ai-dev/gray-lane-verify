@@ -191,31 +191,86 @@
  * 7 (`receipt`, `check`) the receipt's signature and keyset digest verified, no other check failed, and the receipt uses
  * a receipt version, translation policy, refusal code, or event kind this version of gray-lane-verify does not know.
  */
-import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { request as httpsRequest } from "node:https";
 import { pathToFileURL } from "node:url";
-import type { PeerCertificate, TLSSocket } from "node:tls";
-import { adoptKeyset, parseAttestationReportText, parseReceiptText, RECEIPT_ARRIVAL_GRAY_API, reportKeysetValue, type RelayStackChanges, type RelayStackChangesOverflow, type SealedKeyset } from "@gray/attest";
-import { get, isObject, parseSerde, parseStrict, toJsonString, type Json, type JsonObject } from "@gray/json";
+import { parseAttestationReportText, parseReceiptText, RECEIPT_ARRIVAL_GRAY_API, type RelayStackChanges, type RelayStackChangesOverflow, type SealedKeyset } from "@gray/attest";
+import { isObject, parseStrict, toJsonString, type Json, type JsonObject } from "@gray/json";
 import { isRewriteApi } from "@gray/lane";
-import { readUnverifiedBootClaims, verifyAttestation, type AttestationVerification, type QuoteAppraisal, type QuoteVerifier, type VerifyCheck } from "../attestation.ts";
+import type { AttestationVerification, QuoteVerifier, VerifyCheck } from "../attestation.ts";
 import { LANE_ORIGIN_HEADER, readLaneOrigin } from "../lane-origin.ts";
 import { mergePartialReason, verifyResponseReceiptText, type PartialReason, type ReceiptCheck, type ReceiptProtocol, type StackReceiptSummary, type TemplateText } from "../receipt.ts";
 import type { PeerReleaseList } from "../peer.ts";
-import { ENTRY_RECEIPT_RETENTION_SECONDS, PEER_RECORD_RETENTION_MARGIN_SECONDS, RECEIPT_CLOCK_MARGIN_SECONDS, peerNumbersToFetch, peerRecordRetentionBound, readPeerAnswerText, verifyPeerReceipts, withPeerTie, type PeerAnswer, type PeerAnswerError, type PeerReceiptsVerification } from "../peer-receipt.ts";
+import { peerNumbersToFetch, type PeerReceiptsVerification } from "../peer-receipt.ts";
 import { isStackRelayImage, STACK_RELAY_ID_PATTERN, type StackBootResult } from "../stack-boot.ts";
-import { MAX_RELEASE_LIST_BYTES, RELEASE_LIST_DEFAULT_MAX_FUTURE_SECONDS, osImageProvenance, readReleaseListText, releaseEntryForCompose, releaseListAt, releaseRequiresStackTransparency, type ReleaseList } from "../release-list.ts";
-import { bootReportNonce, collateralIssueDate, readStoredAttestationText, type StoredAttestation, type StoredCollateral } from "../stored-attestation.ts";
+import { MAX_RELEASE_LIST_BYTES, readReleaseListText, releaseEntryForCompose, releaseRequiresStackTransparency, type ReleaseList } from "../release-list.ts";
+import type { StoredCollateral } from "../stored-attestation.ts";
 import { releaseFreshnessLocation } from "../release-freshness.ts";
+import {
+  DEFAULT_WAIT_S,
+  EXIT_EXPIRED,
+  EXIT_NOT_END_TO_END,
+  EXIT_PARTIAL,
+  EXIT_UNSUPPORTED,
+  EXIT_UNVERIFIED,
+  EXPIRED_VERDICT,
+  MAX_STORED_RETENTION_SECONDS,
+  MAX_WAIT_S,
+  NOT_END_TO_END_VERDICT,
+  PARTIAL_VERDICT,
+  RECEIPT_ID_FORM,
+  STORED_NOTE,
+  UNSUPPORTED_VERDICT,
+  UNVERIFIED_VERDICT,
+  attestationFailure,
+  attestedCollateralUnreachable,
+  attestedOkFrom,
+  expectedRelayImageFor,
+  fetchAndVerifyPeers,
+  fetchAttestationFromOrigin,
+  joinedReceipt,
+  messageOf,
+  olderBootOf,
+  peersExpired,
+  peersFailed,
+  receiptBootOf,
+  receiptOutcome,
+  runCheckCore,
+  createGuardedKeyedTransport,
+  isKeyedDispatchExpiredError,
+  safeToken,
+  sealedFromReport,
+  transcriptText,
+  verifyReport,
+  verifyStoredBoot,
+  type AttestedKeyset,
+  type CheckLine,
+  type ReceiptFetch,
+  type StoredBoot,
+} from "./check-core.ts";
 import { DEFAULT_ORIGIN, KNOWN_ENTRIES, knownEntry, knownEntryForLaneOrigin, type KnownEntry } from "./entries.ts";
+import { MAX_REPORT_BYTES, NODE_NET, type CliNet, type FetchedReport, type FetchedText } from "./http.ts";
 import { fetchThroughTunnel, TunnelRefusedError, tunnelOrigin } from "./tunnel.ts";
 import { VERSION, versionLine } from "./version.ts";
 
-const MAX_REPORT_BYTES = 1024 * 1024;
-/** The largest receipt `check` reads: an outer receipt with its attempts, with room. */
-const MAX_RECEIPT_BYTES = 1024 * 1024;
+export {
+  EXIT_EXPIRED,
+  EXIT_NOT_END_TO_END,
+  EXIT_PARTIAL,
+  EXIT_UNSUPPORTED,
+  EXIT_UNVERIFIED,
+  EXPIRED_VERDICT,
+  MAX_STORED_RETENTION_SECONDS,
+  NODE_NET,
+  NOT_END_TO_END_VERDICT,
+  PARTIAL_VERDICT,
+  UNSUPPORTED_VERDICT,
+  UNVERIFIED_VERDICT,
+  type CliNet,
+  type FetchedReport,
+  type FetchedText,
+};
 
 /** Flags that take no value; every other `--name` consumes the next argument. */
 const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
@@ -270,34 +325,6 @@ function out(text: string): void {
 function err(text: string): void {
   sink.err(text);
 }
-
-/** One GET answer read up to a bound. */
-export interface FetchedText {
-  readonly status: number;
-  readonly text: string;
-  /** The answer's headers, names in lower case (`check` reads `retry-after` and `x-gray-lane-origin`). */
-  readonly headers?: Readonly<Record<string, string>>;
-}
-
-/**
- * How the CLI asks an origin over TLS: `GET <url>` for an attestation report (with the leaf certificate's SPKI) and
- * `GET <url>` with the customer's key; `getPublic` reads a published file (a release list) with Node's own trust
- * store, never `--ca`; `sleep` waits out a `Retry-After`. Node's `https` and timers by default; a test passes one that
- * records each URL (D60). The two optional members default to Node's.
- */
-export interface CliNet {
-  attestation(url: URL, ca: string | undefined): Promise<FetchedReport>;
-  getWithKey(url: URL, apiKey: string, ca: string | undefined, maxBytes: number): Promise<FetchedText>;
-  getPublic?(url: URL, maxBytes: number): Promise<FetchedText>;
-  sleep?(ms: number): Promise<void>;
-}
-
-export const NODE_NET: CliNet = {
-  attestation: (url, ca) => httpsAttestation(url, ca),
-  getWithKey: (url, apiKey, ca, maxBytes) => httpsWithKey(url, apiKey, ca, maxBytes),
-  getPublic: (url, maxBytes) => httpsGet(url, undefined, undefined, maxBytes),
-  sleep: (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms)),
-};
 
 let net: CliNet = NODE_NET;
 
@@ -717,16 +744,6 @@ function relayMachine(stackBoot: StackBootResult | null): JsonObject | null {
   };
 }
 
-/**
- * S52/S55: the relay image an attested lane's receipts must name: the sealed boot's image, or null for a
- * default-layout lane. Undefined only when the events did not verify, which already failed the attestation.
- */
-function attestedRelayImage(stackBoot: StackBootResult | null): string | null | undefined {
-  if (stackBoot === null || !stackBoot.ok) return undefined;
-  if (stackBoot.facts === null) return null;
-  return stackBoot.facts.phase === "sealed" ? stackBoot.facts.image.image : undefined;
-}
-
 interface Verdict {
   readonly accepted: boolean;
   readonly verdict: string;
@@ -765,112 +782,8 @@ function attestOutcome(verification: AttestationVerification, pins: PinFlags): V
   return { accepted: true, verdict: "PASS", code: 0, collateralUnreachable: false };
 }
 
-export interface FetchedReport {
-  readonly text: string;
-  readonly spkiSha256: string;
-}
-
 function fetchAttestation(origin: URL, nonce: string, ca: string | undefined): Promise<FetchedReport> {
-  const url = new URL("/v1/aci/attestation", origin);
-  url.searchParams.set("nonce", nonce);
-  return net.attestation(url, ca);
-}
-
-function httpsAttestation(url: URL, ca: string | undefined): Promise<FetchedReport> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const request = httpsRequest(
-      url.toString(),
-      {
-        method: "GET",
-        ...(ca === undefined ? {} : { ca }),
-        headers: { accept: "application/json", "user-agent": `gray-lane-verify/${VERSION}` },
-        timeout: 20_000,
-      },
-      (response) => {
-        const socket = response.socket as TLSSocket;
-        const certificate = socket.getPeerCertificate(false);
-        if (certificate === null || certificate === undefined || certificate.raw === undefined) {
-          response.resume();
-          rejectPromise(new Error("the server presented no TLS certificate"));
-          return;
-        }
-        let spkiSha256: string;
-        try {
-          spkiSha256 = spkiOf(certificate);
-        } catch (error) {
-          response.resume();
-          rejectPromise(new Error(`cannot read the server's TLS SPKI: ${messageOf(error)}`));
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let size = 0;
-        response.on("data", (chunk: Buffer) => {
-          size += chunk.length;
-          if (size > MAX_REPORT_BYTES) {
-            response.destroy(new Error(`the attestation report is larger than ${MAX_REPORT_BYTES} bytes`));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        response.on("error", rejectPromise);
-        response.on("end", () => {
-          if (response.statusCode !== 200) {
-            rejectPromise(new Error(`${url.origin} answered ${String(response.statusCode)}`));
-            return;
-          }
-          resolvePromise({ text: Buffer.concat(chunks).toString("utf8"), spkiSha256 });
-        });
-      },
-    );
-    request.on("timeout", () => request.destroy(new Error("the attestation request timed out")));
-    request.on("error", rejectPromise);
-    request.end();
-  });
-}
-
-/**
- * SHA-256 over the DER SubjectPublicKeyInfo of the certificate a TLS peer presented.
- *
- * Not `PeerCertificate.pubkey`: that member is the SPKI DER for an RSA key, but the raw 65-byte EC
- * point for P-256 and absent for Ed25519, so hashing it silently records a value no keyset can
- * contain for EC certificates. `X509Certificate(raw).publicKey.export({type: "spki"})` is the same
- * value `@gray/attest`'s keyset publishes (`tls_public_keys[].spki_sha256`), for every key type Node
- * terminates TLS with.
- */
-function spkiOf(certificate: PeerCertificate): string {
-  if (certificate.raw === undefined) throw new Error("the peer certificate has no DER bytes");
-  const spki = new X509Certificate(certificate.raw).publicKey.export({ type: "spki", format: "der" });
-  return createHash("sha256").update(spki).digest("hex");
-}
-
-interface VerifyReportOptions {
-  readonly nonce: string;
-  readonly release: ReleaseList | null;
-  readonly tlsSpkiSha256?: string;
-  readonly host?: string;
-  readonly nowSecs: bigint;
-  readonly quoteVerifier: QuoteVerifier;
-  readonly expectedRelayId?: string;
-  readonly expectedRelayImage?: string;
-}
-
-function verifyReport(report: Json, options: VerifyReportOptions): Promise<AttestationVerification> {
-  return verifyAttestation(report, {
-    nonce: options.nonce,
-    expectedComposeHashes: options.release?.composeHashes ?? [],
-    expectedOsImageHashes: options.release?.osImageHashes ?? [],
-    osImageMeasurements: options.release?.osImageMeasurements ?? {},
-    // S11b: whether each listed image is a dstack dev image, from the list's own texts.
-    ...(options.release === null
-      ? {}
-      : { osImageProvenance: Object.fromEntries(options.release.osImages.map((entry) => [entry.os_image_hash, osImageProvenance(entry)])) }),
-    ...(options.tlsSpkiSha256 === undefined ? {} : { tlsSpkiSha256: options.tlsSpkiSha256 }),
-    ...(options.host === undefined ? {} : { host: options.host }),
-    ...(options.expectedRelayId === undefined ? {} : { expectedRelayId: options.expectedRelayId }),
-    ...(options.expectedRelayImage === undefined ? {} : { expectedRelayImage: options.expectedRelayImage }),
-    nowSecs: options.nowSecs,
-    quoteVerifier: options.quoteVerifier,
-  });
+  return fetchAttestationFromOrigin(net, origin, nonce, ca);
 }
 
 async function loadQuoteVerifier(args: ParsedArgs, nowSecs: bigint, ca?: string): Promise<QuoteVerifier> {
@@ -959,6 +872,7 @@ function normalizeOrigin(text: string): URL {
 /** The `--allow` list, with the line and machine member that say what made it current (D138). */
 interface PinnedList {
   readonly list: ReleaseList;
+  readonly currentUntil: bigint | null;
   readonly line: string;
   readonly machine: JsonObject;
 }
@@ -1012,7 +926,7 @@ async function loadReleaseList(
     current_by: read.currentBy,
     freshness: read.freshness?.state ?? null,
   };
-  return { list: read.list, line, machine };
+  return { list: read.list, currentUntil: read.currentUntil, line, machine };
 }
 
 function parseUnixSeconds(text: string): bigint {
@@ -1022,6 +936,25 @@ function parseUnixSeconds(text: string): bigint {
 
 function nowSeconds(): bigint {
   return BigInt(Math.floor(Date.now() / 1000));
+}
+
+function makeCommandClock(args: ParsedArgs): {
+  readonly startSecs: bigint;
+  readonly now: () => bigint;
+} {
+  if (!args.flags.has("now")) {
+    const startSecs = nowSeconds();
+    return { startSecs, now: nowSeconds };
+  }
+  const startSecs = parseUnixSeconds(args.flags.get("now") as string);
+  const monoStartMs = performance.now();
+  return {
+    startSecs,
+    now: () => {
+      const elapsedSecs = BigInt(Math.max(0, Math.floor((performance.now() - monoStartMs) / 1000)));
+      return startSecs + elapsedSecs;
+    },
+  };
 }
 
 function parseNonce(text: string): string {
@@ -1057,26 +990,6 @@ function assertFlags(args: ParsedArgs, allowed: readonly string[]): void {
   }
 }
 
-/**
- * Make one line of untrusted text safe to print: every C0/C1 control, DEL, and the Unicode line
- * separators become a literal `\uXXXX`. A signed receipt's template id, key id or body hash can
- * otherwise inject transcript lines and terminal escapes (F-12).
- */
-function transcriptText(text: string): string {
-  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (character) => {
-    const code = character.codePointAt(0) ?? 0;
-    return `\\u${code.toString(16).padStart(4, "0")}`;
-  });
-}
-
-/** A printable token: anything outside `[A-Za-z0-9_.:-]` becomes `_`. */
-function safeToken(text: string): string {
-  return text.replace(/[^A-Za-z0-9_.:-]/g, "_");
-}
-
-/** A check line of any of the verifiers: attestation (`VerifyCheck`) or receipt (`ReceiptCheck`, which can be `expired`). */
-type CheckLine = VerifyCheck | ReceiptCheck;
-
 function printChecks(checks: readonly CheckLine[]): void {
   for (const check of checks) {
     out(`${transcriptText(check.status.toUpperCase().padEnd(4))} ${transcriptText(check.id)}: ${transcriptText(check.detail)}\n`);
@@ -1087,24 +1000,26 @@ function checkValue(check: CheckLine): JsonObject {
   return { id: transcriptText(check.id), status: check.status, detail: transcriptText(check.detail) };
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-/** The keyset a verified report binds, and the transcript of the verification that established it. */
-interface AttestedKeyset {
-  readonly verification: AttestationVerification;
-  /** The keyset adopted from the report, or null when the report carries no valid ACI keyset. */
-  readonly sealed: SealedKeyset | null;
-  readonly nonce: string;
-  /** The parsed attestation report; used only to fail closed on local relay-image mismatches when collateral is unreachable. */
-  readonly report: Json;
-}
-
-async function expectedRelayImageFor(used: AttestedKeyset): Promise<string | null | undefined> {
-  if (used.verification.ok) return attestedRelayImage(used.verification.stackBoot);
-  const unverified = await readUnverifiedBootClaims(used.report);
-  return attestedRelayImage(unverified?.stackBoot ?? null);
+function emitKeyedExpiryFailure(input: {
+  readonly writeHeader: () => void;
+  readonly sayNotSent: boolean;
+  readonly error: { readonly message: string; readonly apiKeySent: boolean };
+  readonly machine: JsonObject;
+}): number {
+  input.writeHeader();
+  if (input.sayNotSent && !input.error.apiKeySent) {
+    out(`API key was not sent: ${transcriptText(input.error.message)}.\n`);
+  }
+  printChecks([{ id: "keyset_expiry", status: "fail", detail: input.error.message }]);
+  out("VERDICT: FAIL\n");
+  out(`${toJsonString({
+    ...input.machine,
+    ok: false,
+    verdict: "FAIL",
+    api_key_sent: input.error.apiKeySent,
+    checks: [{ id: "keyset_expiry", status: "fail", detail: transcriptText(input.error.message) }],
+  })}\n`);
+  return 1;
 }
 
 async function receiptCommand(args: ParsedArgs): Promise<number> {
@@ -1139,7 +1054,8 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
   const peerFlags = readPeerFlags(args, origin, pins);
   const waitS = args.flags.has("wait") ? parseWait(args.flags.get("wait") as string) : DEFAULT_WAIT_S;
   const ca = args.flags.has("ca") ? readText(args.flags.get("ca") as string, "CA certificate") : undefined;
-  const nowSecs = args.flags.has("now") ? parseUnixSeconds(args.flags.get("now") as string) : nowSeconds();
+  const clock = makeCommandClock(args);
+  const nowSecs = clock.startSecs;
   if (pins.releaseKey === null) throw new UsageError("--allow needs --release-key <64 hex>: the signed release list Gray publishes");
   const pinned = await loadReleaseList(pins.allowPath, pins.releaseKey, nowSecs, pins);
   const release = pinned.list;
@@ -1184,23 +1100,46 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
   // Never send GRAY_API_KEY to an unattested origin (including when collateral is unreachable).
   const apiKeyWithheld = origin !== null && liveCollateralUnreachable && (peerFlags !== null || apiKeyFromEnvironment() !== null);
 
+  // Guard keyed stored-boot and peer requests with the same live expiry + TLS callback enforcement
+  // used by `check` and `createLaneVerifier`.
+  const guardedReceiptNet = createGuardedKeyedTransport(net, {
+    nowSecs: clock.now,
+    releaseCurrentUntil: pinned.currentUntil,
+    initialKeyedNotAfter: live?.sealed?.keyset.not_after ?? null,
+  });
+
   // 1.8.0: a receipt of an earlier boot is verified under the keyset of the boot report the entry stored for it, read
   // from the entry or from the file --boot-report names.
-  const stored = liveCollateralUnreachable && bootReportPath === undefined
-    ? null
-    : await storedFor({
-        receiptText,
-        live,
-        bootReportPath: bootReportPath ?? null,
-        origin,
-        apiKey: peerFlags?.apiKey ?? apiKeyFromEnvironment(),
-        ca,
-        waitS,
-        list: release,
-        pins,
-        args,
-        nowSecs,
+  let stored: StoredBoot | null;
+  try {
+    stored = liveCollateralUnreachable && bootReportPath === undefined
+      ? null
+      : await storedFor({
+          transport: guardedReceiptNet.transport,
+          receiptText,
+          live,
+          bootReportPath: bootReportPath ?? null,
+          origin,
+          apiKey: peerFlags?.apiKey ?? apiKeyFromEnvironment(),
+          ca,
+          waitS,
+          list: release,
+          pins,
+          args,
+          nowSecs: clock.now(),
+        });
+  } catch (error) {
+    if (isKeyedDispatchExpiredError(error)) {
+      const machine = live === null ? { command: "receipt", receipt_id: null, keyset_digest: null } : withLaneOrigin(receiptMachine({ attested: live, attestedOk: !liveCollateralUnreachable, pins, receipt: null }), laneOrigin);
+      return emitKeyedExpiryFailure({
+        writeHeader: () => { out(`gray-lane-verify receipt ${receiptPath}\n`); out(`${pinned.line}\n`); out(laneLine); },
+        sayNotSent: origin !== null && (peerFlags !== null || apiKeyFromEnvironment() !== null),
+        error,
+        machine,
       });
+    }
+    throw error;
+  }
   if (stored !== null && !stored.ok && !stored.collateralUnreachable) {
     out(`gray-lane-verify receipt ${receiptPath}\n`);
     out(`${pinned.line}\n`);
@@ -1232,21 +1171,36 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
     ...(protocol === undefined ? {} : { protocol }),
   });
 
-  const peers = peerFlags === null || origin === null || liveCollateralUnreachable || receipt.verdict === "unsupported"
-    ? null
-    : await peerChecks({
-        // What the stored report's fetch left of --wait.
-        flags: { ...peerFlags, waitS: Math.max(peerFlags.waitS - (stored?.waitedS ?? 0), 0) },
-        origin,
-        receiptText,
-        receipt,
-        receivedBody,
-        ...(responseBytes === undefined ? {} : { responseBytes }),
-        templates,
-        ca,
-        nowSecs,
-        quoteVerifier,
+  let peers: PeerReceiptsVerification | null;
+  try {
+    peers = peerFlags === null || origin === null || liveCollateralUnreachable || receipt.verdict === "unsupported"
+      ? null
+      : await peerChecks({
+          transport: guardedReceiptNet.transport,
+          // What the stored report's fetch left of --wait.
+          flags: { ...peerFlags, waitS: Math.max(peerFlags.waitS - (stored?.waitedS ?? 0), 0) },
+          origin,
+          receiptText,
+          receipt,
+          receivedBody,
+          ...(responseBytes === undefined ? {} : { responseBytes }),
+          templates,
+          ca,
+          nowSecs: clock.now(),
+          quoteVerifier,
+          ...(live?.verification.tlsSpkiSha256 ? { expectedSpkiSha256: live.verification.tlsSpkiSha256 } : {}),
+        });
+  } catch (error) {
+    if (isKeyedDispatchExpiredError(error)) {
+      return emitKeyedExpiryFailure({
+        writeHeader: () => { out(`gray-lane-verify receipt ${receiptPath}\n`); out(`${pinned.line}\n`); out(laneLine); },
+        sayNotSent: true,
+        error,
+        machine: withLaneOrigin(receiptMachine({ attested: used, attestedOk, pins, receipt }), laneOrigin),
       });
+    }
+    throw error;
+  }
 
   const anyCollateralUnreachable = attestationCollateralUnreachable || peers?.collateralUnreachable === true;
   const anyUnsupported = receipt.verdict === "unsupported" || peers?.unsupported === true;
@@ -1293,81 +1247,6 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
   const partialJson = outcome.code === EXIT_PARTIAL ? partialMachine(receipt, combinedPartialReason) : {};
   out(`${toJsonString(peers === null ? { ...machine, ...partialJson } : { ...machine, ok: machine.ok === true && peers.ok, peers: peersMachine(peers), ...expiredMachine(peers), ...partialJson })}\n`);
   return ok ? 0 : outcome.code;
-}
-
-/** 1.8.0: what the `keyset_attestation` line adds for a keyset an earlier boot's stored report shows. */
-const STORED_NOTE = "; attested at boot, stored report";
-
-/** `receipt` and `check`'s verdict for a receipt that verified, read with the other checks (`others`). */
-export const NOT_END_TO_END_VERDICT = "VALID, NOT END TO END: arrived through Gray's API";
-/** The exit code of `NOT_END_TO_END_VERDICT`. */
-export const EXIT_NOT_END_TO_END = 3;
-/** `receipt --peers` and `check`'s verdict when no check failed and a peer record had expired (1.7.1). */
-export const EXPIRED_VERDICT = "EXPIRED";
-/** The exit code of `EXPIRED_VERDICT`. */
-export const EXIT_EXPIRED = 4;
-/** `receipt` and `check`'s verdict when no check failed and the response bytes are a part of what a client that left was queued (1.7.1). */
-export const PARTIAL_VERDICT = "PARTIAL";
-/** The exit code of `PARTIAL_VERDICT`. */
-export const EXIT_PARTIAL = 5;
-/** `attest`, `receipt`, and `check`'s verdict when Intel PCS/PCCS collateral was unreachable and no non-collateral check failed. */
-export const UNVERIFIED_VERDICT = "UNVERIFIED";
-/** The exit code of `UNVERIFIED_VERDICT`. */
-export const EXIT_UNVERIFIED = 6;
-/** `receipt` and `check`'s verdict when a genuinely signed receipt uses a version, policy, refusal code, or event kind this verifier does not know. */
-export const UNSUPPORTED_VERDICT = "UNSUPPORTED";
-/** The exit code of `UNSUPPORTED_VERDICT`. */
-export const EXIT_UNSUPPORTED = 7;
-
-/**
- * The verdict line and exit code of a receipt's checks, with whether every check but the arrival passed (`valid`): a
- * receipt whose only failed check is `client_connection` is genuine and not end to end (docs/design/one-address.md).
- * `others`: no other check failed; `expired`: a peer record was past the entry's retention; `collateralUnreachable`:
- * Intel PCS/PCCS collateral could not be reached and no non-collateral check failed; `unsupported`: the receipt (or a
- * peer's inner receipt) passed signature/keyset checks but uses a version, policy, refusal code, or event kind this
- * verifier does not know. Precedence: FAIL (1) > UNVERIFIED (6) > UNSUPPORTED (7) > PARTIAL (5) > EXPIRED (4) >
- * VALID, NOT END TO END (3) > PASS (0).
- */
-function receiptOutcome(
-  receipt: Awaited<ReturnType<typeof verifyResponseReceiptText>>,
-  others: boolean,
-  expired: boolean,
-  osPinned: boolean,
-  collateralUnreachable = false,
-  partialReason: PartialReason | null = receipt.partialReason,
-  unsupported = receipt.verdict === "unsupported",
-): { readonly verdict: string; readonly code: number; readonly valid: boolean; readonly collateralUnreachable: boolean } {
-  if (!others || receipt.verdict === "fail") return { verdict: "FAIL", code: 1, valid: false, collateralUnreachable: false };
-  if (collateralUnreachable) return { verdict: UNVERIFIED_VERDICT, code: EXIT_UNVERIFIED, valid: false, collateralUnreachable: true };
-  if (receipt.verdict === "unsupported" || unsupported) return { verdict: UNSUPPORTED_VERDICT, code: EXIT_UNSUPPORTED, valid: false, collateralUnreachable: false };
-  if (receipt.verdict === "partial" || partialReason !== null) return { verdict: `${PARTIAL_VERDICT}${osPinned ? "" : " (OS UNPINNED)"}`, code: EXIT_PARTIAL, valid: false, collateralUnreachable: false };
-  if (expired) return { verdict: `${EXPIRED_VERDICT}${osPinned ? "" : " (OS UNPINNED)"}`, code: EXIT_EXPIRED, valid: false, collateralUnreachable: false };
-  if (receipt.verdict === "not_end_to_end") return { verdict: `${NOT_END_TO_END_VERDICT}${osPinned ? "" : " (OS UNPINNED)"}`, code: EXIT_NOT_END_TO_END, valid: true, collateralUnreachable: false };
-  return { verdict: osPinned ? "PASS" : "PASS (OS UNPINNED)", code: 0, valid: true, collateralUnreachable: false };
-}
-
-/** The receipt as printed: with the peer checks, its `served_attempt` passes on the attempt they tie (`withPeerTie`). */
-function joinedReceipt<T extends { readonly checks: readonly ReceiptCheck[] }>(receipt: T, peers: PeerReceiptsVerification | null): T {
-  return peers === null ? receipt : ({ ...receipt, checks: withPeerTie(receipt.checks, peers) } as T);
-}
-
-/** The peer checks failed: a non-collateral check failed, or they did not pass for any reason but an expired record, unsupported feature, partial transparency check, or unreachable collateral (fail-closed). */
-function peersFailed(peers: PeerReceiptsVerification | null): boolean {
-  const partialOnly =
-    peers !== null &&
-    peers.partialReason !== null &&
-    peers.partialReason !== undefined &&
-    peers.checks.every((check) => check.status !== "fail");
-  const unsupportedOnly =
-    peers !== null &&
-    peers.unsupported === true &&
-    peers.checks.every((check) => check.status !== "fail");
-  return peers !== null && !peers.ok && !peersExpired(peers) && !peers.collateralUnreachable && !unsupportedOnly && !partialOnly;
-}
-
-/** Every peer check that did not pass was skipped or an expired record, and there was one. */
-function peersExpired(peers: PeerReceiptsVerification | null): boolean {
-  return peers !== null && peers.expired.length > 0 && peers.checks.every((check) => check.status !== "fail");
 }
 
 /**
@@ -1490,14 +1369,8 @@ function stackFreshnessSource(list: string, given: string | null, freshnessKey: 
   return given !== null ? { source: given, optional: false } : { source: releaseFreshnessLocation(list), optional: true };
 }
 
-/** The largest `/peers/{n}` answer read: a report (MAX_REPORT_BYTES) and an inner receipt (at most 64 KiB) with room. */
-const MAX_PEER_ANSWER_BYTES = MAX_REPORT_BYTES + 256 * 1024;
-
-/**
- * `--peers`: each peer attempt's records fetched from the entry and checked (`verifyPeerReceipts`). Only after the outer
- * receipt verified: its peer events are what the records are held to. A fetch that fails is a FAIL line, not an error.
- */
 async function peerChecks(input: {
+  readonly transport?: CliNet;
   readonly flags: PeerFlags;
   readonly origin: URL;
   readonly receiptText: string;
@@ -1508,143 +1381,23 @@ async function peerChecks(input: {
   readonly ca: string | undefined;
   readonly nowSecs: bigint;
   readonly quoteVerifier: QuoteVerifier;
+  readonly expectedSpkiSha256?: string;
 }): Promise<PeerReceiptsVerification> {
-  const parsed = parseReceiptText(input.receiptText);
-  if (input.receipt.verdict === "fail" || input.receipt.verdict === "unsupported" || !parsed.ok || input.receipt.receiptId === null) {
-    return {
-      ok: false,
-      checks: [{ id: "peers", status: "skip", detail: input.receipt.verdict === "unsupported" ? "not checked: the outer receipt uses an unsupported feature" : "not checked: the outer receipt did not verify" }],
-      peers: [],
-      expired: [],
-      tied: null,
-      collateralUnreachable: false,
-      unsupported: input.receipt.verdict === "unsupported",
-    };
-  }
-  const outer = parsed.value;
-  const answers = new Map<string, PeerAnswer | PeerAnswerError>();
-  const sleep = net.sleep ?? (NODE_NET.sleep as NonNullable<CliNet["sleep"]>);
-  // One --wait for every record: the seconds slept for one are gone for the next.
-  let waitedS = 0;
-  for (const n of peerNumbersToFetch(outer)) {
-    const url = new URL(`/v1/aci/receipts/${encodeURIComponent(input.receipt.receiptId)}/peers/${n}`, input.origin);
-    let fetched: FetchedText;
-    let waitedHereS = 0;
-    try {
-      for (;;) {
-        fetched = await net.getWithKey(url, input.flags.apiKey, input.ca, MAX_PEER_ANSWER_BYTES);
-        // The stack VM has not signed its receipt yet (receipt-route.ts), or the entry could not reach it, or (1.8.0) the
-        // entry's receipt store did not answer: ask again. A receipt that does not match (peer_receipt_mismatch), and
-        // every other answer, is taken as it is.
-        if (!askAgain(fetched)) break;
-        const leftS = input.flags.waitS - waitedS;
-        if (leftS <= 0) break;
-        const retryS = Math.min(retryAfterSeconds(fetched.headers?.["retry-after"]), leftS);
-        await sleep(retryS * 1000);
-        waitedS += retryS;
-        waitedHereS += retryS;
-      }
-    } catch (error) {
-      answers.set(n.toString(), { error: `cannot fetch ${url.pathname}: ${messageOf(error)}` });
-      continue;
-    }
-    if (fetched.status !== 200) {
-      // The status and the exact code: verifyPeerReceipts reads a 404 receipt_not_found past the retention as expired.
-      const code = exactErrorCode(fetched.text);
-      const still = askAgain(fetched) ? `, still after ${String(waitedHereS)} s: ask again later, or give --wait more seconds` : "";
-      answers.set(n.toString(), { error: `${url.pathname} answered ${fetched.status}${errorCodeOf(fetched.text)}${still}`, status: fetched.status, code });
-      continue;
-    }
-    const read = readPeerAnswerText(fetched.text);
-    answers.set(n.toString(), read.ok ? read.answer : { error: `${url.pathname} is not a peer record: ${read.message}` });
-  }
-  return verifyPeerReceipts({
-    outer,
+  return fetchAndVerifyPeers(input.transport ?? net, {
+    apiKey: input.flags.apiKey,
+    list: input.flags.list,
+    waitS: input.flags.waitS,
+    ...(input.flags.expectedRelayPublicKey === undefined ? {} : { expectedRelayPublicKey: input.flags.expectedRelayPublicKey }),
+    origin: input.origin,
+    receiptText: input.receiptText,
+    receipt: input.receipt,
     receivedBody: input.receivedBody,
     ...(input.responseBytes === undefined ? {} : { responseBytes: input.responseBytes }),
     templates: input.templates,
-    releaseList: input.flags.list,
-    quoteVerifier: input.quoteVerifier,
+    ca: input.ca,
     nowSecs: input.nowSecs,
-    answers,
-    ...(input.flags.expectedRelayPublicKey === undefined ? {} : { expectedRelayPublicKey: input.flags.expectedRelayPublicKey }),
-  });
-}
-
-/** The entry's 502 for a record of a stack VM it could not get yet (receipt-route.ts), an answer asked again. */
-const PEER_RECEIPT_UNAVAILABLE = "peer_receipt_unavailable";
-
-/** A `/peers/<n>` answer asked again within --wait: 502 peer_receipt_unavailable, or 503 receipt_lookup_unavailable. */
-function askAgain(fetched: FetchedText): boolean {
-  const code = exactErrorCode(fetched.text);
-  return (fetched.status === 502 && code === PEER_RECEIPT_UNAVAILABLE) || (fetched.status === 503 && code === RECEIPT_LOOKUP_UNAVAILABLE);
-}
-
-/** The `error.code` string of an ACI error body (`{error: {code}}`) exactly as sent, or null. */
-function exactErrorCode(text: string): string | null {
-  try {
-    const code = get(get(parseStrict(text), "error"), "code");
-    return typeof code === "string" ? code : null;
-  } catch {
-    return null;
-  }
-}
-
-/** ` (<code>)` of an ACI error body (`{error: {code}}`), or nothing. */
-function errorCodeOf(text: string): string {
-  try {
-    const code = get(get(parseStrict(text), "error"), "code");
-    return typeof code === "string" ? ` (${safeToken(code)})` : "";
-  } catch {
-    return "";
-  }
-}
-
-/** One GET over TLS with the customer's key as a bearer credential (never in the URL), the body read up to `maxBytes`. */
-function httpsWithKey(url: URL, apiKey: string, ca: string | undefined, maxBytes: number): Promise<FetchedText> {
-  return httpsGet(url, apiKey, ca, maxBytes);
-}
-
-/** One GET over TLS, with the customer's key as a bearer credential when given; status, headers and body up to `maxBytes`. */
-function httpsGet(url: URL, apiKey: string | undefined, ca: string | undefined, maxBytes: number): Promise<FetchedText> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const request = httpsRequest(
-      url.toString(),
-      {
-        method: "GET",
-        ...(ca === undefined ? {} : { ca }),
-        headers: {
-          accept: "application/json",
-          ...(apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}` }),
-          "user-agent": `gray-lane-verify/${VERSION}`,
-        },
-        timeout: 20_000,
-      },
-      (response) => {
-        const chunks: Buffer[] = [];
-        let size = 0;
-        response.on("data", (chunk: Buffer) => {
-          size += chunk.length;
-          if (size > maxBytes) {
-            response.destroy(new Error(`the answer is larger than ${maxBytes} bytes`));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        response.on("error", rejectPromise);
-        response.on("end", () => {
-          const headers: Record<string, string> = {};
-          for (const [name, value] of Object.entries(response.headers)) {
-            if (typeof value === "string") headers[name.toLowerCase()] = value;
-            else if (Array.isArray(value)) headers[name.toLowerCase()] = value.join(", ");
-          }
-          resolvePromise({ status: response.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8"), headers });
-        });
-      },
-    );
-    request.on("timeout", () => request.destroy(new Error("the request timed out")));
-    request.on("error", rejectPromise);
-    request.end();
+    quoteVerifier: input.quoteVerifier,
+    ...(input.expectedSpkiSha256 === undefined ? {} : { expectedSpkiSha256: input.expectedSpkiSha256 }),
   });
 }
 
@@ -1690,12 +1443,6 @@ async function attestFromReport(report: Json, nonce: string, release: ReleaseLis
   return { verification, sealed, nonce, report };
 }
 
-function sealedFromReport(report: Json): SealedKeyset | null {
-  const value = reportKeysetValue(report);
-  if (value === undefined) return null;
-  return adoptKeyset(value);
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // 1.8.0: a receipt of an earlier boot, verified with the boot report the entry stored for it
 // ---------------------------------------------------------------------------------------------------------------
@@ -1706,6 +1453,7 @@ function sealedFromReport(report: Json): SealedKeyset | null {
  * `origin`. Null when neither applies: the receipt is the live boot's, or `--report` attested it.
  */
 async function storedFor(input: {
+  readonly transport?: CliNet;
   readonly receiptText: string;
   readonly live: AttestedKeyset | null;
   readonly bootReportPath: string | null;
@@ -1718,7 +1466,10 @@ async function storedFor(input: {
   readonly args: ParsedArgs;
   readonly nowSecs: bigint;
 }): Promise<StoredBoot | null> {
-  const common = { list: input.list, pins: input.pins, args: input.args, nowSecs: input.nowSecs, ca: input.ca };
+  const transport = input.transport ?? net;
+  const quoteVerifierFor = (collateral: StoredCollateral | null, checkedAt: bigint | null) =>
+    storedQuoteVerifier(input.args, collateral, checkedAt, input.nowSecs, input.ca);
+  const common = { list: input.list, pins: input.pins, nowSecs: input.nowSecs, quoteVerifierFor };
   if (input.bootReportPath !== null) {
     const text = readText(input.bootReportPath, "boot report");
     const older = receiptBootOf(input.receiptText);
@@ -1726,361 +1477,25 @@ async function storedFor(input: {
       const detail = "the receipt does not read as a receipt with an id, a keyset digest and a served_at, so no boot report can be matched to it";
       return { ok: false, checks: [{ id: "stored_attestation", status: "fail", detail }], lines: [], machine: null, waitedS: 0, collateralUnreachable: false };
     }
-    return storedBootAttestation({ source: { kind: "file", path: input.bootReportPath, text }, older, ...common });
+    return verifyStoredBoot(transport, { source: { kind: "file", path: input.bootReportPath, text }, older, ...common });
   }
   const liveDigest = input.live?.sealed?.digest;
   if (input.origin === null || liveDigest === undefined) return null;
   const older = olderBootOf(input.receiptText, liveDigest);
   if (older === null) return null;
-  return storedBootAttestation({ source: { kind: "fetch", origin: input.origin, liveDigest, apiKey: input.apiKey, ca: input.ca, waitS: input.waitS }, older, ...common });
-}
-
-/** The boot a receipt names: its id, keyset, signed time and signed retention. */
-interface OlderBoot {
-  readonly receiptId: string;
-  readonly keysetDigest: string;
-  readonly servedAt: bigint;
-  /** The receipt's signed `retention_seconds`, null when it carries none (an hour in the entry's memory). */
-  readonly retentionSeconds: bigint | null;
-}
-
-/** The receipt's id, keyset, `served_at` and `retention_seconds`; null when it does not read as a receipt with them. */
-function receiptBootOf(receiptText: string): OlderBoot | null {
-  let value: Json;
-  try {
-    value = parseSerde(receiptText);
-  } catch {
-    return null;
-  }
-  if (!isObject(value)) return null;
-  const digest = get(value, "workload_keyset_digest");
-  const receiptId = get(value, "receipt_id");
-  const servedAt = get(value, "served_at");
-  const retention = get(value, "retention_seconds");
-  if (typeof digest !== "string" || typeof receiptId !== "string" || !RECEIPT_ID_FORM.test(receiptId) || typeof servedAt !== "bigint" || servedAt < 0n) return null;
-  return { receiptId, keysetDigest: digest, servedAt, retentionSeconds: typeof retention === "bigint" ? retention : null };
-}
-
-/** The receipt's boot when it names a keyset other than `liveDigest`; null otherwise. */
-function olderBootOf(receiptText: string, liveDigest: string): OlderBoot | null {
-  const boot = receiptBootOf(receiptText);
-  return boot === null || boot.keysetDigest === liveDigest ? null : boot;
-}
-
-/** Where an earlier boot's report comes from: the entry's `/attestation` (online) or a saved answer (`--boot-report`). */
-type StoredSource =
-  | { readonly kind: "fetch"; readonly origin: URL; readonly liveDigest: string; readonly apiKey: string | null; readonly ca: string | undefined; readonly waitS: number }
-  | { readonly kind: "file"; readonly path: string; readonly text: string };
-
-/** The longest a boot's stored collateral may have been checked before the receipt was served: a missed daily refresh. */
-const STORED_COLLATERAL_MAX_AGE_SECONDS = 2n * 86_400n;
-
-/**
- * Item (a) and (b) of the stored collateral's time (PR #1129 review), with A = `attested_at`, C =
- * `collateral_check.checked_at`, S = the receipt's `served_at`, N = now and the 300 s clock margin:
- *
- *   (a) A - 300 <= C <= N + 300, and (b) C >= S - 2 days - 300.
- *
- * Why. The collateral is Intel-signed (TCB info, QE identity, CRLs under Intel's root), so no one can forge it; what
- * an entry, or anyone serving `/attestation`, can do is choose an older genuine one, from before Intel revoked the
- * platform or downgraded its TCB, and date the check accordingly. dcap-qvl takes C as its clock, so a backdated C
- * would make that old collateral current again. The entry refreshes the boot's collateral daily (same report, new
- * collateral and C), so (b) ties C to at most two days before the receipt was served, one missed refresh tolerated,
- * and (a) keeps C within the boot's life up to now. Online, `retention_window` ((c), S >= N - (retention_seconds +
- * 3 900)) ties S to the receipt's signed retention, so together a platform revocation older than the retention plus
- * two days and the margins cannot be hidden by backdating. A saved report (`--boot-report`) is checked later by
- * design, so (c) does not apply there and the transcript says so; (a) and (b) still do.
- */
-function collateralWindowCheck(attestedAt: bigint, checkedAt: bigint, servedAt: bigint, nowSecs: bigint): CheckLine {
-  const margin = RECEIPT_CLOCK_MARGIN_SECONDS;
-  const earliest = servedAt - STORED_COLLATERAL_MAX_AGE_SECONDS - margin;
-  const at = `collateral checked at ${String(checkedAt)}`;
-  if (checkedAt < attestedAt - margin) return { id: "collateral_window", status: "fail", detail: `${at}, before the boot was attested at ${String(attestedAt)} (with ${String(margin)} s for clocks)` };
-  if (checkedAt > nowSecs + margin) return { id: "collateral_window", status: "fail", detail: `${at}, after now ${String(nowSecs)} (with ${String(margin)} s for clocks)` };
-  if (checkedAt < earliest) {
-    return {
-      id: "collateral_window",
-      status: "fail",
-      detail: `${at}, more than two days before the receipt was served at ${String(servedAt)} (the earliest taken is ${String(earliest)}; the entry refreshes the collateral daily): an older collateral may hide a later revocation`,
-    };
-  }
-  return { id: "collateral_window", status: "pass", detail: `${at}: after the boot was attested at ${String(attestedAt)}, not after now, and at most two days before the receipt was served at ${String(servedAt)}` };
-}
-
-/** (c), online only: the receipt was served within its signed retention of now. */
-/**
- * The most of a receipt's signed `retention_seconds` the online stored-boot window counts: the entry's own 30 days
- * (docs/design/persisted-receipts.md section 3). The member is signed by the receipt's own keyset, so a hostile origin on
- * a since-revoked platform could sign 2^32 - 1 (136 years) and backdate `served_at` and the collateral's check to before
- * the revocation; capped, the window ends 30 days and 3 900 s after serving whatever the receipt says.
- */
-export const MAX_STORED_RETENTION_SECONDS = 2_592_000n;
-
-function retentionWindowCheck(older: OlderBoot, source: StoredSource, nowSecs: bigint): CheckLine {
-  if (source.kind === "file") {
-    return { id: "retention_window", status: "skip", detail: `not checked: the boot report is a saved file (--boot-report ${transcriptText(source.path)}), checked after the entry's retention by design` };
-  }
-  const signed = older.retentionSeconds;
-  const capped = signed !== null && signed > MAX_STORED_RETENTION_SECONDS;
-  const retention = signed === null ? ENTRY_RECEIPT_RETENTION_SECONDS : capped ? MAX_STORED_RETENTION_SECONDS : signed;
-  const bound = peerRecordRetentionBound(retention);
-  const earliest = nowSecs - bound;
-  const said = signed === null
-    ? `${String(retention)} s (no retention_seconds signed: an hour)`
-    : capped
-      ? `${String(retention)} s (its signed retention_seconds ${String(signed)}, counted at most ${String(MAX_STORED_RETENTION_SECONDS)} s)`
-      : `${String(retention)} s (its signed retention_seconds)`;
-  return older.servedAt >= earliest
-    ? { id: "retention_window", status: "pass", detail: `served at ${String(older.servedAt)}, within ${said} + ${String(PEER_RECORD_RETENTION_MARGIN_SECONDS)} s of now ${String(nowSecs)}` }
-    : { id: "retention_window", status: "fail", detail: `served at ${String(older.servedAt)}, before ${String(earliest)}: more than ${said} + ${String(PEER_RECORD_RETENTION_MARGIN_SECONDS)} s before now ${String(nowSecs)}; check it with its saved /attestation answer (--boot-report)` };
-}
-
-/** The entry's 503 when its receipt store (R2, through the bridge) did not answer (persisted-receipts.md section 6). */
-const RECEIPT_LOOKUP_UNAVAILABLE = "receipt_lookup_unavailable";
-/** The largest `/attestation` answer read: a report and its collateral (about 20 KB), with room. */
-const MAX_STORED_ANSWER_BYTES = MAX_REPORT_BYTES + 256 * 1024;
-
-type StoredBoot =
-  | {
-    readonly ok: true;
-    /** The stored report's verification and the keyset it binds: what the receipt is verified under. */
-    readonly attested: AttestedKeyset;
-    readonly checks: readonly CheckLine[];
-    readonly lines: readonly string[];
-    readonly machine: JsonObject;
-    readonly attestedAt: bigint;
-    readonly waitedS: number;
-  }
-  | {
-    readonly ok: false;
-    readonly checks: readonly CheckLine[];
-    readonly lines: readonly string[];
-    readonly machine: JsonObject | null;
-    readonly waitedS: number;
-    /** True ONLY when the stored boot report used live collateral, PCS/PCCS was unreachable, and zero non-collateral checks failed. */
-    readonly collateralUnreachable: boolean;
-    /** Present when `collateralUnreachable` is true so callers still verify the receipt to keep FAIL > UNVERIFIED. */
-    readonly unverifiedAttested?: AttestedKeyset;
-  };
-
-/**
- * `GET <origin>/v1/aci/receipts/<id>/attestation` with the key that made the request, asked again after a
- * `503 receipt_lookup_unavailable`'s `Retry-After` while `waitS` lasts.
- */
-async function fetchStoredAttestation(url: URL, apiKey: string, ca: string | undefined, waitS: number): Promise<{ readonly ok: true; readonly text: string; readonly waitedS: number } | { readonly ok: false; readonly detail: string; readonly waitedS: number }> {
-  const sleep = net.sleep ?? (NODE_NET.sleep as NonNullable<CliNet["sleep"]>);
-  let waitedS = 0;
-  for (;;) {
-    let fetched: FetchedText;
-    try {
-      fetched = await net.getWithKey(url, apiKey, ca, MAX_STORED_ANSWER_BYTES);
-    } catch (error) {
-      return { ok: false, detail: `cannot fetch ${url.pathname}: ${messageOf(error)}`, waitedS };
-    }
-    if (fetched.status === 200) return { ok: true, text: fetched.text, waitedS };
-    if (fetched.status === 503 && exactErrorCode(fetched.text) === RECEIPT_LOOKUP_UNAVAILABLE) {
-      const leftS = waitS - waitedS;
-      if (leftS > 0) {
-        const retryS = Math.min(retryAfterSeconds(fetched.headers?.["retry-after"]), leftS);
-        await sleep(retryS * 1000);
-        waitedS += retryS;
-        continue;
-      }
-      return { ok: false, detail: `${url.pathname} still answers 503 ${RECEIPT_LOOKUP_UNAVAILABLE} after ${String(waitedS)} s: the entry's receipt store did not answer; ask again later, or give --wait more seconds`, waitedS };
-    }
-    return { ok: false, detail: `${url.pathname} answered ${String(fetched.status)}${errorCodeOf(fetched.text)}`, waitedS };
-  }
-}
-
-/**
- * Whether the release list at the receipt's `served_at` takes the stored report's compose (`releaseListAt`): a current
- * release, or a superseded one whose window covers `served_at`. A line for the transcript, null without a compose.
- */
-function releaseAtCheck(list: ReleaseList, composeHash: string | null, servedAt: bigint): { readonly check: CheckLine; readonly supersededAt: bigint | null } | null {
-  if (composeHash === null) return null;
-  const hash = safeToken(composeHash);
-  if (list.composeHashes.includes(composeHash)) {
-    return { check: { id: "release_at", status: "pass", detail: `compose ${hash} is a current release of the list` }, supersededAt: null };
-  }
-  const superseded = (list.superseded ?? []).find((entry) => entry.compose_hash === composeHash);
-  if (superseded === undefined) {
-    return { check: { id: "release_at", status: "fail", detail: `compose ${hash} is not in the release list, current or superseded` }, supersededAt: null };
-  }
-  const until = superseded.superseded_at + RELEASE_LIST_DEFAULT_MAX_FUTURE_SECONDS;
-  const window = `superseded at ${String(superseded.superseded_at)}, accepted until ${String(until)}`;
-  return servedAt <= until
-    ? { check: { id: "release_at", status: "pass", detail: `compose ${hash} accepted at the receipt's served_at ${String(servedAt)}: ${window}` }, supersededAt: superseded.superseded_at }
-    : { check: { id: "release_at", status: "fail", detail: `compose ${hash} not accepted at the receipt's served_at ${String(servedAt)}: ${window}` }, supersededAt: superseded.superseded_at };
-}
-
-/**
- * The receipt's keyset from the boot report the entry stored for the earlier boot that signed it (the module's
- * comment): fetched, its receipt id, keyset digest and derived nonce checked, then verified like `--report --nonce`
- * with the stored collateral at its `checked_at` (or live collateral), the keyset's `not_after` at `served_at`, and the
- * compose taken from the release list at `served_at`.
- */
-async function storedBootAttestation(input: {
-  readonly source: StoredSource;
-  readonly older: OlderBoot;
-  readonly list: ReleaseList;
-  readonly pins: PinFlags;
-  readonly args: ParsedArgs;
-  readonly nowSecs: bigint;
-  readonly ca: string | undefined;
-}): Promise<StoredBoot> {
-  const { older, source } = input;
-  const why = source.kind === "fetch"
-    ? `the receipt names keyset ${safeToken(older.keysetDigest)}, not the one ${source.origin.origin} attests now (${source.liveDigest}): an earlier boot signed it`
-    : `the receipt names keyset ${safeToken(older.keysetDigest)}, checked against the boot report saved in ${transcriptText(source.path)} (--boot-report)`;
-  const failed = (
-    detail: string,
-    waitedS: number,
-    checks: readonly CheckLine[] = [],
-    machine: JsonObject | null = null,
-    collateralUnreachable = false,
-    unverifiedAttested?: AttestedKeyset,
-  ): StoredBoot => ({
-    ok: false,
-    checks: [...checks, { id: "stored_attestation", status: "fail", detail }],
-    lines: [],
-    machine,
-    waitedS,
-    collateralUnreachable,
-    ...(unverifiedAttested === undefined ? {} : { unverifiedAttested }),
+  return verifyStoredBoot(transport, {
+    source: {
+      kind: "fetch",
+      origin: input.origin,
+      liveDigest,
+      apiKey: input.apiKey,
+      ca: input.ca,
+      waitS: input.waitS,
+      ...(input.live?.verification.tlsSpkiSha256 ? { expectedSpkiSha256: input.live.verification.tlsSpkiSha256 } : {}),
+    },
+    older,
+    ...common,
   });
-  let text: string;
-  let where: string;
-  let waitedS = 0;
-  if (source.kind === "fetch") {
-    if (source.apiKey === null) return failed(`${why}, and that boot's stored report is read with the key that made the request: set GRAY_API_KEY`, 0);
-    const url = new URL(`/v1/aci/receipts/${encodeURIComponent(older.receiptId)}/attestation`, source.origin);
-    const fetched = await fetchStoredAttestation(url, source.apiKey, source.ca, source.waitS);
-    waitedS = fetched.waitedS;
-    if (!fetched.ok) return failed(`${why}; its stored report: ${fetched.detail}`, waitedS);
-    text = fetched.text;
-    where = url.pathname;
-  } else {
-    text = source.text;
-    where = transcriptText(source.path);
-  }
-  const fetched = { waitedS };
-  const read = readStoredAttestationText(text);
-  if (!read.ok) return failed(`${why}; ${where} is not a stored boot report: ${read.message}`, fetched.waitedS);
-  const answer: StoredAttestation = read.answer;
-  if (answer.receipt_id !== older.receiptId) return failed(`${why}; the stored report answered is for receipt ${answer.receipt_id}`, fetched.waitedS);
-  if (answer.keyset_digest !== older.keysetDigest) return failed(`${why}; the stored report is for keyset ${answer.keyset_digest}, not the receipt's`, fetched.waitedS);
-  const derived = bootReportNonce(answer.keyset_digest);
-  if (answer.nonce !== derived) return failed(`${why}; the stored report's nonce ${answer.nonce} is not ${derived}, the one derived from its keyset digest`, fetched.waitedS);
-
-  const checkedAt = answer.collateral_check?.checked_at ?? null;
-  // The collateral's time and the receipt's, before the collateral is used (collateralWindowCheck says why).
-  const timeChecks: CheckLine[] = [
-    answer.collateral === null || checkedAt === null
-      ? { id: "collateral_window", status: "skip", detail: "no collateral stored with the report: the quote is verified with live collateral now, so no stored time is bound" }
-      : collateralWindowCheck(answer.attested_at, checkedAt, older.servedAt, input.nowSecs),
-    retentionWindowCheck(older, source, input.nowSecs),
-  ];
-  const timeFailure = timeChecks.find((check) => check.status === "fail");
-  if (timeFailure !== undefined) return failed(`${why}; the stored report's times are not accepted (${timeFailure.id})`, fetched.waitedS, timeChecks);
-  const verifier = await storedQuoteVerifier(input.args, answer.collateral, checkedAt, input.nowSecs, input.ca);
-  let appraisal: QuoteAppraisal | null = null;
-  const quoteVerifier: QuoteVerifier = async (quote) => {
-    appraisal = await verifier(quote);
-    return appraisal;
-  };
-  const release = releaseListAt(input.list, older.servedAt);
-  const sealed = sealedFromReport(answer.report);
-  // The keyset's not_after is held to the time the receipt was signed, not to now.
-  const verification = await verifyReport(answer.report, { nonce: answer.nonce, release, nowSecs: older.servedAt, quoteVerifier });
-  const attested: AttestedKeyset = { verification, sealed, nonce: answer.nonce, report: answer.report };
-  const window = releaseAtCheck(input.list, verification.composeHash, older.servedAt);
-  const tcbStatus = (appraisal as QuoteAppraisal | null)?.tcbStatus ?? null;
-  const collateral = answer.collateral === null ? "live" : "stored";
-  const issueDate = answer.collateral === null ? null : collateralIssueDate(answer.collateral);
-  const machine: JsonObject = {
-    source: source.kind === "fetch" ? "fetched" : "file",
-    keyset_digest: answer.keyset_digest,
-    nonce: answer.nonce,
-    attested_at: answer.attested_at,
-    served_at: older.servedAt,
-    collateral,
-    collateral_issue_date: issueDate === null ? null : transcriptText(issueDate),
-    checked_at: checkedAt,
-    tcb_status: tcbStatus === null ? null : safeToken(tcbStatus),
-    compose_hash: verification.composeHash,
-    superseded_at: window?.supersededAt ?? null,
-  };
-  const windowChecks = [...timeChecks, ...(window === null ? [] : [window.check])];
-  if (!attestedOkFrom(attested, input.pins) || sealed === null || sealed.digest !== older.keysetDigest || window?.check.status === "fail") {
-    const stored = verification.checks.filter((check) => check.status !== "pass").map((check) => ({ ...check, id: `stored:${check.id}` }));
-    const storedOnlyCollateral =
-      answer.collateral === null &&
-      attestedCollateralUnreachable(attested, input.pins) &&
-      sealed !== null &&
-      sealed.digest === older.keysetDigest &&
-      window?.check.status !== "fail";
-    const detail = sealed !== null && sealed.digest !== older.keysetDigest && verification.ok
-      ? `the stored report binds keyset ${sealed.digest}, not the receipt's`
-      : `the stored boot report did not verify: ${attestationFailure(verification, input.pins, sealed?.digest ?? null)}`;
-    return failed(
-      `${why}; ${detail}`,
-      fetched.waitedS,
-      [...stored, ...windowChecks],
-      machine,
-      storedOnlyCollateral,
-      storedOnlyCollateral ? attested : undefined,
-    );
-  }
-  const status = tcbStatus === null ? "(none reported)" : safeToken(tcbStatus);
-  const lines = [
-    `stored_report: attested at boot, stored report: ${why}. ${source.kind === "fetch" ? "The entry stored" : "The file holds"} that boot's report, attested at ${String(answer.attested_at)} with nonce ${answer.nonce}, `
-      + "derived from the keyset digest: no verifier chose it, so it shows the keyset came from the measured VM, not that the VM runs now\n",
-    answer.collateral === null
-      ? `collateral: none stored with the report: the quote was verified with live collateral now: TCB ${status}\n`
-      : `collateral: stored with the report, issued ${issueDate === null ? "(no issueDate)" : transcriptText(issueDate)}, the quote verified with it at ${String(checkedAt)}: TCB ${status}\n`,
-  ];
-  return { ok: true, attested, checks: windowChecks, lines, machine, attestedAt: answer.attested_at, waitedS: fetched.waitedS };
-}
-
-/** Whether the attested keyset came from a fully verified report under the requested pinning. */
-function attestedOkFrom(attested: AttestedKeyset, pins: PinFlags): boolean {
-  const verification = attested.verification;
-  return (
-    verification.ok &&
-    verification.composePinned &&
-    (verification.osPinned || pins.acceptOsUnpinned) &&
-    attested.sealed !== null &&
-    verification.keysetDigest !== null &&
-    verification.keysetDigest === attested.sealed.digest
-  );
-}
-
-/**
- * Whether an attestation failed ONLY because Intel PCS/PCCS collateral was unreachable, with every
- * non-collateral check (including pinning policy and keyset consistency) satisfied.
- */
-function attestedCollateralUnreachable(attested: AttestedKeyset, pins: PinFlags): boolean {
-  const verification = attested.verification;
-  return (
-    !verification.ok &&
-    verification.collateralUnreachable &&
-    verification.composePinned &&
-    (verification.osPinned || pins.acceptOsUnpinned) &&
-    attested.sealed !== null &&
-    verification.keysetDigest !== null &&
-    verification.keysetDigest === attested.sealed.digest
-  );
-}
-
-function attestationFailure(verification: AttestationVerification, pins: PinFlags, sealedDigest: string | null): string {
-  if (!verification.ok) {
-    const failed = verification.checks.filter((check) => check.status === "fail").map((check) => check.id);
-    return `the report did not verify (${failed.length === 0 ? "no failing check reported" : failed.join(", ")})`;
-  }
-  if (!verification.composePinned) return "the report's compose hash is not pinned by a release list";
-  if (!verification.osPinned && !pins.acceptOsUnpinned) return "the release list pins no OS image; pass --accept-os-unpinned to accept";
-  if (sealedDigest === null) return "the report carries no valid ACI workload keyset";
-  return `the verified keyset digest ${String(verification.keysetDigest)} does not match the report keyset ${sealedDigest}`;
 }
 
 function receiptMachine(input: {
@@ -2332,13 +1747,6 @@ function entryDefaults(args: ParsedArgs, origin: URL, list: "entry" | "stack"): 
 // check: one answer, every step
 // ---------------------------------------------------------------------------------------------------------------
 
-/** A receipt id as the entry names it in `x-receipt-id` (`rcpt_` and 32 lower-case hex digits). */
-const RECEIPT_ID_FORM = /^rcpt_[0-9a-f]{32}$/;
-const DEFAULT_WAIT_S = 30;
-const MAX_WAIT_S = 600;
-/** The longest single wait a `Retry-After` may ask for; the entry asks 1 s (receipts.ts RECEIPT_PENDING_RETRY_AFTER_S). */
-const MAX_RETRY_AFTER_S = 10;
-
 /** The key that made the request, from the environment only (a command line is visible to other processes); null when unset. */
 function apiKeyFromEnvironment(): string | null {
   const apiKey = process.env.GRAY_API_KEY;
@@ -2352,96 +1760,6 @@ function parseWait(text: string): number {
   return Number(text);
 }
 
-/** A `Retry-After` in whole seconds, 1 to MAX_RETRY_AFTER_S; anything else (absent, a date) is 1. */
-function retryAfterSeconds(value: string | undefined): number {
-  if (value === undefined || !/^[0-9]{1,6}$/.test(value.trim())) return 1;
-  return Math.min(Math.max(Number(value.trim()), 1), MAX_RETRY_AFTER_S);
-}
-
-/** The `{error: {code}}` of an ACI error body as a printable token, or null. */
-function errorCodeText(text: string): string | null {
-  try {
-    const code = get(get(parseStrict(text), "error"), "code");
-    return typeof code === "string" ? safeToken(code) : null;
-  } catch {
-    return null;
-  }
-}
-
-type ReceiptFetch =
-  | {
-    readonly ok: true;
-    readonly text: string;
-    /** The origin asked. */
-    readonly asked: URL;
-    /** The replica the receipt is held by: `--lane-origin`, or the one the answer's `x-gray-lane-origin` named; else null. */
-    readonly laneOrigin: URL | null;
-    /** Whether `laneOrigin` came from the answer's header rather than the flag. */
-    readonly named: boolean;
-    readonly pending: number;
-    /** 1.8.0: the `503 receipt_lookup_unavailable` answers waited out. */
-    readonly unavailable: number;
-    readonly waitedS: number;
-  }
-  | { readonly ok: false; readonly asked: URL; readonly status: number; readonly detail: string; readonly pending: number; readonly unavailable: number; readonly waitedS: number };
-
-/**
- * `GET <origin>/v1/aci/receipts/<id>` with the key that made the request (docs/trust-model.en.md, "Checking it"): at
- * `--lane-origin` when given, else at `--origin`; a `503 receipt_pending`, or (1.8.0) a `503 receipt_lookup_unavailable`
- * when the entry's receipt store did not answer, is asked again after its `Retry-After` until `waitS` is spent. An entry replica names itself in every answer's `x-gray-lane-origin` (ER6): the receipt is
- * that replica's, so that origin, read by the rule of `lane-origin.ts`, is the one attested. The header only says
- * where; the receipt still verifies only under the keyset attested there.
- */
-async function fetchReceipt(input: {
-  readonly origin: URL;
-  readonly laneOrigin: URL | null;
-  readonly receiptId: string;
-  readonly apiKey: string;
-  readonly ca: string | undefined;
-  readonly waitS: number;
-}): Promise<ReceiptFetch> {
-  const asked = input.laneOrigin ?? input.origin;
-  const url = new URL(`/v1/aci/receipts/${encodeURIComponent(input.receiptId)}`, asked);
-  const sleep = net.sleep ?? (NODE_NET.sleep as NonNullable<CliNet["sleep"]>);
-  let pending = 0;
-  let unavailable = 0;
-  let waitedS = 0;
-  for (;;) {
-    let answer: FetchedText;
-    try {
-      answer = await net.getWithKey(url, input.apiKey, input.ca, MAX_RECEIPT_BYTES);
-    } catch (error) {
-      throw new UsageError(`cannot fetch ${asked.origin}${url.pathname}: ${messageOf(error)}`);
-    }
-    const code = answer.status === 200 ? null : errorCodeText(answer.text);
-    if (answer.status === 503 && (code === "receipt_pending" || code === RECEIPT_LOOKUP_UNAVAILABLE)) {
-      const retryS = retryAfterSeconds(answer.headers?.["retry-after"]);
-      if (waitedS + retryS > input.waitS) {
-        const detail = code === "receipt_pending"
-          ? `the entry still answers 503 receipt_pending after ${String(waitedS)} s: the answer may still be streaming; ask again, or give --wait more seconds`
-          : `the entry still answers 503 ${RECEIPT_LOOKUP_UNAVAILABLE} after ${String(waitedS)} s: its receipt store did not answer; ask again later, or give --wait more seconds`;
-        return { ok: false, asked, status: 503, pending, unavailable, waitedS, detail };
-      }
-      if (code === "receipt_pending") pending += 1;
-      else unavailable += 1;
-      await sleep(retryS * 1000);
-      waitedS += retryS;
-      continue;
-    }
-    if (answer.status !== 200) return { ok: false, asked, status: answer.status, pending, unavailable, waitedS, detail: receiptRefusal(answer, code, asked, input.laneOrigin !== null) };
-    const named = answer.headers?.[LANE_ORIGIN_HEADER];
-    if (named === undefined) return { ok: true, text: answer.text, asked, laneOrigin: input.laneOrigin, named: false, pending, unavailable, waitedS };
-    const read = readLaneOrigin(named, input.origin);
-    if (!read.ok) {
-      return { ok: false, asked, status: 200, pending, unavailable, waitedS, detail: `the answer names ${transcriptText(named)} in ${LANE_ORIGIN_HEADER}, which is refused: ${read.reason}` };
-    }
-    if (input.laneOrigin !== null && read.origin.origin !== input.laneOrigin.origin) {
-      return { ok: false, asked, status: 200, pending, unavailable, waitedS, detail: `asked ${input.laneOrigin.origin}, but the answer names ${read.origin.origin} in ${LANE_ORIGIN_HEADER} as the origin that answered` };
-    }
-    return { ok: true, text: answer.text, asked, laneOrigin: read.origin, named: input.laneOrigin === null, pending, unavailable, waitedS };
-  }
-}
-
 /** ` after 2 pending answer(s) (4 s)` and the like, or nothing when the receipt came at once. */
 function fetchWaits(fetched: { readonly pending: number; readonly unavailable: number; readonly waitedS: number }): string {
   const parts = [
@@ -2449,22 +1767,6 @@ function fetchWaits(fetched: { readonly pending: number; readonly unavailable: n
     ...(fetched.unavailable === 0 ? [] : [`${String(fetched.unavailable)} receipt_lookup_unavailable answer(s)`]),
   ];
   return parts.length === 0 ? "" : ` after ${parts.join(" and ")} (${String(fetched.waitedS)} s)`;
-}
-
-/** Why the entry gave no receipt, with what to do about it; the key is never named. */
-function receiptRefusal(answer: FetchedText, code: string | null, asked: URL, laneGiven: boolean): string {
-  const said = `${asked.origin} answered ${String(answer.status)}${code === null ? "" : ` ${code}`}`;
-  if (answer.status === 401) return `${said}: present the key that made the request as GRAY_API_KEY`;
-  if (answer.status === 404 && code === "receipt_not_found") {
-    const there = answer.headers?.[LANE_ORIGIN_HEADER];
-    const where = laneGiven
-      ? ""
-      : ` Only the copy of the entry that answered holds a receipt: pass the answer's ${LANE_ORIGIN_HEADER} header as --lane-origin${there === undefined ? "" : ` (this answer came from ${transcriptText(there)})`}.`;
-    return `${said}: no receipt with this id for this key. The entry keeps a receipt for the time its signed retention_seconds says after the answer ends `
-      + `(30 days on an entry that stores its receipts; an hour on a receipt without retention_seconds), and only for the key that made the request.${where}`
-      + " A receipt id carries no signed time, so a receipt the entry no longer gives is a failure here; to check one after that time, check a saved receipt with --receipt.";
-  }
-  return said;
 }
 
 async function checkCommand(given: ParsedArgs): Promise<number> {
@@ -2505,12 +1807,14 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
       ? { list: defaults.entry.stackList, freshness: null }
       : null;
   const ca = args.flags.has("ca") ? readText(args.flags.get("ca") as string, "CA certificate") : undefined;
-  const nowSecs = args.flags.has("now") ? parseUnixSeconds(args.flags.get("now") as string) : nowSeconds();
+  const clock = makeCommandClock(args);
+  const nowSecs = clock.startSecs;
   const receivedBody = readBytes(requestPath, "request body");
   const responseBytes = args.flags.has("response") ? readBytes(args.flags.get("response") as string, "response body") : undefined;
   const templates = args.flags.has("templates") ? loadTemplates(args.flags.get("templates") as string) : [];
   const protocol = args.flags.has("protocol") ? parseProtocol(args.flags.get("protocol") as string) : undefined;
   const savedText = savedPath === null ? null : readText(savedPath, "receipt");
+  const bootReport = bootReportPath === null ? null : { path: bootReportPath, text: readText(bootReportPath, "boot report") };
   const releaseKeyHex = args.flags.get("release-key") as string;
   const pinned = await loadReleaseList(pins.allowPath, pins.releaseKey, nowSecs, { ...pins, freshnessOptional: defaults.entry !== null });
   const quoteVerifier = await loadQuoteVerifier(args, nowSecs, ca);
@@ -2523,60 +1827,115 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
     out(`${pinned.line}\n`);
   };
 
-  // 1. Attest the target origin BEFORE sending GRAY_API_KEY anywhere on the network.
-  // With --boot-report, no origin is attested up front; if the receipt names peer attempts and GRAY_API_KEY
-  // is set, the peer-record origin is attested below before any key-bearing request is sent.
-  const initialAttestAt = laneOriginGiven ?? origin;
-  let attested: AttestedKeyset | null = bootReportPath === null
-    ? await attestFromOrigin(initialAttestAt, pinned.list, ca, nowSecs, quoteVerifier)
-    : null;
-  let sealed = attested?.sealed ?? null;
-  let attestedOk = attested !== null && attestedOkFrom(attested, pins) && sealed !== null;
-  let liveCollateralUnreachable = attested !== null && !attestedOk && attestedCollateralUnreachable(attested, pins);
-  let apiKeyWithheld = false;
-  let apiKeyWithheldDetail: string | null = null;
-
-  if (attested !== null && !attestedOk && !liveCollateralUnreachable) {
-    const hadKey = receiptId !== null || apiKey !== null;
-    preamble();
-    if (laneOriginGiven !== null) {
-      out(`lane_origin: ${laneOriginGiven.origin} (${LANE_ORIGIN_HEADER}, a replica of ${origin.origin})\n`);
+  let core: Awaited<ReturnType<typeof runCheckCore>>;
+  try {
+    core = await runCheckCore(net, {
+      origin,
+      laneOriginGiven,
+      receiptId,
+      savedReceiptText: savedText,
+      bootReport,
+      apiKey,
+      receivedBody,
+      ...(responseBytes === undefined ? {} : { responseBytes }),
+      templates,
+      ...(protocol === undefined ? {} : { protocol }),
+      release: pinned.list,
+      releaseCurrentUntil: pinned.currentUntil,
+      pins,
+      ca,
+      waitS,
+      nowSecs: clock.now,
+      ...(expectedRelayPublicKey === undefined ? {} : { expectedRelayPublicKey }),
+      attestOrigin: async (target) => ({
+        attested: await attestFromOrigin(target, pinned.list, ca, clock.now(), quoteVerifier),
+        fromCache: false,
+      }),
+      quoteVerifier,
+      quoteVerifierFor: (collateral, checkedAt) => storedQuoteVerifier(args, collateral, checkedAt, clock.now(), ca),
+      ...(stack === null
+        ? {}
+        : {
+            loadPeerList: async (): Promise<PeerReleaseList> => {
+              const freshnessFrom = stackFreshnessSource(stack.list, stack.freshness, pins.freshnessKey);
+              const freshnessText = freshnessFrom === null
+                ? null
+                : freshnessFrom.optional
+                  ? await readSource(freshnessFrom.source, "stack freshness document").catch(() => null)
+                  : await readSource(freshnessFrom.source, "stack freshness document");
+              return {
+                text: await readSource(stack.list, "stack release list"),
+                publicKey: pins.releaseKey as Uint8Array,
+                ...(freshnessFrom === null || pins.freshnessKey === null ? {} : { freshness: { text: freshnessText, publicKey: pins.freshnessKey } }),
+              };
+            },
+          }),
+      onReceiptTransportError: (asked, pathname, error) => new UsageError(`cannot fetch ${asked.origin}${pathname}: ${messageOf(error)}`),
+    });
+  } catch (error) {
+    if (isKeyedDispatchExpiredError(error)) {
+      return emitKeyedExpiryFailure({
+        writeHeader: () => {
+          preamble();
+          if (laneOriginGiven !== null) {
+            out(`lane_origin: ${laneOriginGiven.origin} (${LANE_ORIGIN_HEADER}, a replica of ${origin.origin})\n`);
+          }
+        },
+        sayNotSent: receiptId !== null || apiKey !== null,
+        error,
+        machine: {
+          command: "check",
+          ...(receiptId === null ? {} : { receipt_id: receiptId }),
+          origin: origin.origin,
+          ...(laneOriginGiven === null ? {} : { lane_origin: laneOriginGiven.origin }),
+          release_key: releaseKeyHex,
+          release_list: pinned.machine,
+          peers: [],
+        },
+      });
     }
-    if (hadKey) out(`API key was not sent: origin attestation of ${initialAttestAt.origin} failed.\n`);
-    printChecks(attested.verification.checks);
-    printChecks([{ id: "keyset_attestation", status: "fail", detail: attestationFailure(attested.verification, pins, sealed?.digest ?? null) }]);
-    out("VERDICT: FAIL\n");
-    out(`${toJsonString({
-      ...receiptMachine({ attested, attestedOk: false, pins, receipt: null }),
-      command: "check",
-      ok: false,
-      verdict: "FAIL",
-      ...(receiptId === null ? {} : { receipt_id: receiptId }),
-      origin: origin.origin,
-      ...(laneOriginGiven === null ? {} : { lane_origin: laneOriginGiven.origin }),
-      fetch: null,
-      release_key: releaseKeyHex,
-      release_list: pinned.machine,
-      peers: [],
-      ...(hadKey ? { api_key_sent: false } : {}),
-    })}\n`);
-    return 1;
+    throw error;
   }
 
-  if (liveCollateralUnreachable && receiptId !== null) {
-    // Intel PCS/PCCS collateral is unreachable, so the origin is unattested.
-    // Never transmit GRAY_API_KEY to fetch the receipt; exit 6 (UNVERIFIED) with an explicit notice.
-    const attestedRef = attested as AttestedKeyset;
+  if (core.kind === "initial_attestation_failed") {
+    const { attested, collateralUnreachable, initialAttestAt, apiKeySent } = core;
+    const sealed = attested.sealed;
+    if (!collateralUnreachable) {
+      const hadKey = receiptId !== null || apiKey !== null;
+      preamble();
+      if (laneOriginGiven !== null) {
+        out(`lane_origin: ${laneOriginGiven.origin} (${LANE_ORIGIN_HEADER}, a replica of ${origin.origin})\n`);
+      }
+      if (hadKey && !apiKeySent) out(`API key was not sent: origin attestation of ${initialAttestAt.origin} failed.\n`);
+      printChecks(attested.verification.checks);
+      printChecks([{ id: "keyset_attestation", status: "fail", detail: attestationFailure(attested.verification, pins, sealed?.digest ?? null) }]);
+      out("VERDICT: FAIL\n");
+      out(`${toJsonString({
+        ...receiptMachine({ attested, attestedOk: false, pins, receipt: null }),
+        command: "check",
+        ok: false,
+        verdict: "FAIL",
+        ...(receiptId === null ? {} : { receipt_id: receiptId }),
+        origin: origin.origin,
+        ...(laneOriginGiven === null ? {} : { lane_origin: laneOriginGiven.origin }),
+        fetch: null,
+        release_key: releaseKeyHex,
+        release_list: pinned.machine,
+        peers: [],
+        ...(hadKey ? { api_key_sent: apiKeySent } : {}),
+      })}\n`);
+      return 1;
+    }
     preamble();
     if (laneOriginGiven !== null) {
       out(`lane_origin: ${laneOriginGiven.origin} (${LANE_ORIGIN_HEADER}, a replica of ${origin.origin})\n`);
     }
     out(`API key was not sent: Intel PCS/PCCS collateral was unreachable, so ${initialAttestAt.origin} could not be attested.\n`);
-    printChecks(attestedRef.verification.checks);
-    printChecks([{ id: "keyset_attestation", status: "fail", detail: attestationFailure(attestedRef.verification, pins, sealed?.digest ?? null) }]);
+    printChecks(attested.verification.checks);
+    printChecks([{ id: "keyset_attestation", status: "fail", detail: attestationFailure(attested.verification, pins, sealed?.digest ?? null) }]);
     out(`VERDICT: ${UNVERIFIED_VERDICT}\n`);
     out(`${toJsonString({
-      ...receiptMachine({ attested: attestedRef, attestedOk: false, pins, receipt: null }),
+      ...receiptMachine({ attested, attestedOk: false, pins, receipt: null }),
       command: "check",
       ok: false,
       verdict: UNVERIFIED_VERDICT,
@@ -2593,45 +1952,27 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
     return EXIT_UNVERIFIED;
   }
 
-  // 2. The receipt: fetched from the attested origin, or the saved one.
-  let receiptText: string;
-  let laneOrigin = laneOriginGiven;
-  let fetched: Extract<ReceiptFetch, { ok: true }> | null = null;
-  if (receiptId !== null) {
-    const answer = await fetchReceipt({ origin, laneOrigin: laneOriginGiven, receiptId, apiKey: apiKey as string, ca, waitS });
-    if (!answer.ok) {
-      preamble();
-      printChecks([{ id: "receipt_fetch", status: "fail", detail: answer.detail }]);
-      out("VERDICT: FAIL\n");
-      out(`${toJsonString({
-        command: "check",
-        ok: false,
-        verdict: "FAIL",
-        receipt_id: receiptId,
-        origin: origin.origin,
-        ...(laneOriginGiven === null ? {} : { lane_origin: laneOriginGiven.origin }),
-        fetch: { from: answer.asked.origin, status: BigInt(answer.status), pending_answers: BigInt(answer.pending), unavailable_answers: BigInt(answer.unavailable), waited_s: BigInt(answer.waitedS) },
-        checks: [{ id: "receipt_fetch", status: "fail", detail: transcriptText(answer.detail) }],
-      })}\n`);
-      return 1;
-    }
-    fetched = answer;
-    receiptText = answer.text;
-    laneOrigin = answer.laneOrigin;
-  } else {
-    receiptText = savedText as string;
+  if (core.kind === "receipt_fetch_failed") {
+    const answer = core.fetch;
+    preamble();
+    printChecks([{ id: "receipt_fetch", status: "fail", detail: answer.detail }]);
+    out("VERDICT: FAIL\n");
+    out(`${toJsonString({
+      command: "check",
+      ok: false,
+      verdict: "FAIL",
+      receipt_id: receiptId,
+      origin: origin.origin,
+      ...(laneOriginGiven === null ? {} : { lane_origin: laneOriginGiven.origin }),
+      fetch: { from: answer.asked.origin, status: BigInt(answer.status), pending_answers: BigInt(answer.pending), unavailable_answers: BigInt(answer.unavailable), waited_s: BigInt(answer.waitedS) },
+      checks: [{ id: "receipt_fetch", status: "fail", detail: transcriptText(answer.detail) }],
+    })}\n`);
+    return 1;
   }
 
-  // 3. If the entry redirected to a distinct replica (`x-gray-lane-origin`), attest that replica BEFORE
-  // sending GRAY_API_KEY to it for stored boot reports or peer records.
-  const attestAt = laneOrigin ?? origin;
-  if (bootReportPath === null && attestAt.origin !== initialAttestAt.origin) {
-    attested = await attestFromOrigin(attestAt, pinned.list, ca, nowSecs, quoteVerifier);
-    sealed = attested.sealed ?? null;
-    attestedOk = attestedOkFrom(attested, pins) && sealed !== null;
-    liveCollateralUnreachable = !attestedOk && attestedCollateralUnreachable(attested, pins);
-  }
-
+  const fetched = core.fetched;
+  const laneOrigin = core.laneOrigin;
+  const attestAt = core.attestAt;
   const fetchLine = (fetched === null
     ? `receipt read from ${savedPath as string}\n`
     : `receipt fetched from ${fetched.asked.origin}${fetchWaits(fetched)}\n`)
@@ -2651,44 +1992,29 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
     release_list: pinned.machine,
     peers: peers === null ? [] : peersMachine(peers),
   });
-  if (attested !== null && (!attestedOk || sealed === null) && !liveCollateralUnreachable) {
+
+  if (core.kind === "replica_attestation_failed") {
+    const { attested, apiKeySent } = core;
     preamble();
     out(fetchLine);
     out(laneLine);
-    if (apiKey !== null) out(`API key was not sent to ${attestAt.origin}: origin attestation failed.\n`);
+    if (apiKey !== null && !apiKeySent) {
+      out(`API key was not sent to ${attestAt.origin}: origin attestation failed.\n`);
+    } else if (apiKey !== null) {
+      out(`Further keyed requests to ${attestAt.origin} were blocked: origin attestation failed.\n`);
+    }
     printChecks(attested.verification.checks);
-    printChecks([{ id: "keyset_attestation", status: "fail", detail: attestationFailure(attested.verification, pins, sealed?.digest ?? null) }]);
+    printChecks([{ id: "keyset_attestation", status: "fail", detail: attestationFailure(attested.verification, pins, attested.sealed?.digest ?? null) }]);
     out("VERDICT: FAIL\n");
     out(`${toJsonString({
-      ...checkMachine(receiptMachine({ attested, attestedOk, pins, receipt: null }), false, "FAIL", null),
-      ...(fetched === null && apiKey !== null ? { api_key_sent: false } : {}),
+      ...checkMachine(receiptMachine({ attested, attestedOk: false, pins, receipt: null }), false, "FAIL", null),
+      ...(apiKey !== null && (fetched === null || apiKeySent) ? { api_key_sent: apiKeySent } : {}),
     })}\n`);
     return 1;
   }
-  const outer = parseReceiptText(receiptText);
-  const peerCount = outer.ok ? peerNumbersToFetch(outer.value).length : 0;
-  if (liveCollateralUnreachable && (apiKey !== null || peerCount > 0)) {
-    apiKeyWithheld = true;
-    apiKeyWithheldDetail = `API key was not sent: Intel PCS/PCCS collateral was unreachable, so ${attestAt.origin} could not be attested.\n`;
-  }
-  // 1.8.0: a receipt of an earlier boot is verified under the keyset of the boot report the entry stored for it.
-  // Skip network stored-attestation fetch when live origin attestation is unverified.
-  const stored = liveCollateralUnreachable && bootReportPath === null
-    ? null
-    : await storedFor({
-        receiptText,
-        live: attested,
-        bootReportPath,
-        origin: attestAt,
-        apiKey,
-        ca,
-        waitS: Math.max(waitS - (fetched?.waitedS ?? 0), 0),
-        list: pinned.list,
-        pins,
-        args,
-        nowSecs,
-      });
-  if (stored !== null && !stored.ok && !stored.collateralUnreachable) {
+
+  if (core.kind === "stored_boot_failed") {
+    const { attested, attestedOk, stored } = core;
     preamble();
     out(fetchLine);
     out(laneLine);
@@ -2698,114 +2024,24 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
     out(`${toJsonString({ ...base, checks: stored.checks.map(checkValue), ...(stored.machine === null ? {} : { stored_attestation: stored.machine }) })}\n`);
     return 1;
   }
-  const storedCollateralUnreachable = stored !== null && !stored.ok && stored.collateralUnreachable;
-  const used = stored === null ? (attested as AttestedKeyset) : stored.ok ? stored.attested : (stored.unverifiedAttested as AttestedKeyset);
-  const attestationCollateralUnreachable = liveCollateralUnreachable || storedCollateralUnreachable;
-  const finalAttestedOk = !attestationCollateralUnreachable;
+
+  const {
+    attested,
+    used,
+    stored,
+    receipt,
+    idCheck: maybeIdCheck,
+    peers,
+    liveCollateralUnreachable,
+    finalAttestedOk,
+    apiKeyWithheld,
+    apiKeyWithheldDetail,
+    outcome,
+    ok,
+  } = core;
+  const idCheck: VerifyCheck[] = maybeIdCheck === null ? [] : [maybeIdCheck];
   const keyset = used.sealed as SealedKeyset;
-  const relayImage = await expectedRelayImageFor(used);
-  const requireStackTransparency = releaseRequiresStackTransparency(releaseEntryForCompose(pinned.list, used.verification.composeHash));
-  const receipt = await verifyResponseReceiptText(receiptText, {
-    receivedBody,
-    templates,
-    keyset,
-    expectedKeysetDigest: keyset.digest,
-    ...(relayImage === undefined ? {} : { expectedRelayImage: relayImage }),
-    ...(requireStackTransparency ? { requireStackTransparency: true } : {}),
-    ...(responseBytes === undefined ? {} : { responseBytes }),
-    ...(protocol === undefined ? {} : { protocol }),
-  });
-
-  // The entry answered for the id asked: the receipt must be that one, not another receipt of the same key.
-  const idCheck: VerifyCheck[] = receiptId === null
-    ? []
-    : [receipt.receiptId === receiptId
-      ? { id: "receipt_id", status: "pass", detail: `${receiptId}, the id asked for` }
-      : { id: "receipt_id", status: "fail", detail: `asked for ${receiptId}, the entry answered the receipt ${receipt.receiptId === null ? "(none)" : safeToken(receipt.receiptId)}` }];
-
-  // 4. The provider's VM: every attempt the receipt names there, from the records the attested origin serves.
-  // Never send GRAY_API_KEY to fetch peer records from an unattested origin (including under --boot-report).
-  let peers: PeerReceiptsVerification | null = null;
-  if (peerCount > 0 && !liveCollateralUnreachable && receipt.verdict !== "unsupported") {
-    if (apiKey === null) {
-      peers = { ok: false, peers: [], expired: [], tied: null, collateralUnreachable: false, unsupported: false, partialReason: null, checks: [{ id: "peers", status: "fail", detail: `the receipt names ${String(peerCount)} attempt(s) in a provider's VM, whose records are read with the key that made the request: set GRAY_API_KEY` }] };
-    } else if (stack === null) {
-      peers = { ok: false, peers: [], expired: [], tied: null, collateralUnreachable: false, unsupported: false, partialReason: null, checks: [{ id: "peers", status: "fail", detail: `the receipt names ${String(peerCount)} attempt(s) in a provider's VM: pass --allow-stack <Gray's signed stack release list> to check them` }] };
-    } else {
-      let peerOriginPassCheck: ReceiptCheck | null = null;
-      let peerOriginBlocked = false;
-      if (attested === null) {
-        // Under --boot-report, `attestAt` has not been attested yet. Attest it live BEFORE any key-bearing peer fetch.
-        const peerOriginAttested = await attestFromOrigin(attestAt, pinned.list, ca, nowSecs, quoteVerifier);
-        const peerOriginOk = attestedOkFrom(peerOriginAttested, pins) && peerOriginAttested.sealed !== null;
-        const peerOriginCollateralUnreachable = !peerOriginOk && attestedCollateralUnreachable(peerOriginAttested, pins);
-        if (!peerOriginOk) {
-          peerOriginBlocked = true;
-          apiKeyWithheld = true;
-          apiKeyWithheldDetail = peerOriginCollateralUnreachable
-            ? `API key was not sent: Intel PCS/PCCS collateral was unreachable, so ${attestAt.origin} could not be attested.\n`
-            : `API key was not sent to ${attestAt.origin}: origin attestation failed.\n`;
-          peers = {
-            ok: false,
-            peers: [],
-            expired: [],
-            tied: null,
-            collateralUnreachable: peerOriginCollateralUnreachable,
-            unsupported: false,
-            partialReason: null,
-            checks: [
-              ...peerOriginAttested.verification.checks.map((c) => ({ ...c, id: `peer_origin:${c.id}` })),
-              { id: "peer_origin_attestation", status: "fail", detail: attestationFailure(peerOriginAttested.verification, pins, peerOriginAttested.sealed?.digest ?? null) },
-            ],
-          };
-        } else {
-          peerOriginPassCheck = {
-            id: "peer_origin_attestation",
-            status: "pass",
-            detail: `${peerOriginAttested.sealed!.digest}; compose ${peerOriginAttested.verification.composeHash ?? "(unpinned)"}${peerOriginAttested.verification.osPinned ? "" : " (OS unpinned, accepted)"}`,
-          };
-        }
-      }
-      if (!peerOriginBlocked) {
-        const freshnessFrom = stackFreshnessSource(stack.list, stack.freshness, pins.freshnessKey);
-        const freshnessText = freshnessFrom === null
-          ? null
-          : freshnessFrom.optional
-            ? await readSource(freshnessFrom.source, "stack freshness document").catch(() => null)
-            : await readSource(freshnessFrom.source, "stack freshness document");
-        const list: PeerReleaseList = {
-          text: await readSource(stack.list, "stack release list"),
-          publicKey: pins.releaseKey,
-          ...(freshnessFrom === null || pins.freshnessKey === null ? {} : { freshness: { text: freshnessText, publicKey: pins.freshnessKey } }),
-        };
-        const checkedPeers = await peerChecks({
-          // What the receipt's own fetch and its stored report's left of --wait.
-          flags: {
-            apiKey,
-            list,
-            waitS: Math.max(waitS - (fetched?.waitedS ?? 0) - (stored?.waitedS ?? 0), 0),
-            ...(expectedRelayPublicKey === undefined ? {} : { expectedRelayPublicKey }),
-          },
-          origin: attestAt,
-          receiptText,
-          receipt,
-          receivedBody,
-          ...(responseBytes === undefined ? {} : { responseBytes }),
-          templates,
-          ca,
-          nowSecs,
-          quoteVerifier,
-        });
-        peers = peerOriginPassCheck === null ? checkedPeers : { ...checkedPeers, checks: [peerOriginPassCheck, ...checkedPeers.checks] };
-      }
-    }
-  }
-
-  const anyCollateralUnreachable = attestationCollateralUnreachable || peers?.collateralUnreachable === true;
-  const anyUnsupported = receipt.verdict === "unsupported" || peers?.unsupported === true;
   const combinedPartialReason = mergePartialReason(receipt.partialReason, peers?.partialReason ?? null);
-  const ok = finalAttestedOk && receipt.ok && idCheck.every((entry) => entry.status !== "fail") && (peers === null || peers.ok);
-  const outcome = receiptOutcome(receipt, idCheck.every((entry) => entry.status !== "fail") && !peersFailed(peers), peersExpired(peers), used.verification.osPinned, anyCollateralUnreachable, combinedPartialReason, anyUnsupported);
   const verdict = outcome.verdict;
   const note = stored === null ? "" : STORED_NOTE;
   const failedAttestation = liveCollateralUnreachable && attested !== null ? attested : used;
@@ -2857,7 +2093,7 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
   out(`${toJsonString({
     ...machine,
     ...(outcome.collateralUnreachable ? { collateral_unreachable: true } : {}),
-    ...(apiKeyWithheld && fetched === null ? { api_key_sent: false } : {}),
+    ...(apiKeyWithheld ? { api_key_sent: core.apiKeySent } : {}),
     ...(stored === null || stored.machine === null ? {} : { stored_attestation: stored.machine }),
     ...expiredMachine(peers),
     ...partialJson,
