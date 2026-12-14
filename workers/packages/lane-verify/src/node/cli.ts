@@ -1623,7 +1623,7 @@ function stackMachine(stack: StackReceiptSummary): JsonObject {
     replaced_error: stack.replaced_error,
     served_attempt: nullableToken(stack.served_attempt),
     served_as: nullableToken(stack.served_as),
-    // Gray's declared changes to the served answer (gray-lane-response-rewrites-v1): ops and paths of its closed list.
+    // Gray's declared changes to the served answer (gray-lane-response-rewrites-v1 and -v2): ops and paths of their closed lists.
     rewrites: stack.rewrites.map((rewrite) => ({ seq: nullableToken(rewrite.seq), op: safeToken(rewrite.op), path: rewrite.path })),
     feed_incomplete: nullableToken(stack.feed_incomplete),
     ...(stack.appended_texts.length === 0 && stack.appended_texts_omitted === 0n

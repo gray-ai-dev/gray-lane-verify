@@ -106,6 +106,8 @@ import {
   EVENT_REQUEST_RECEIVED,
   EVENT_REQUEST_TRANSLATED,
   EVENT_RESPONSE_RETURNED,
+  STACK_RESPONSE_REWRITE_POLICIES,
+  STACK_RESPONSE_REWRITE_POLICY_ID_FORM,
   EVENT_UPSTREAM_RESPONSE,
   EVENT_UPSTREAM_VERIFIED,
   KNOWN_EVENT_TYPES,
@@ -262,6 +264,13 @@ export interface VerifyResponseReceiptOptions {
    * `partialReason` instead of a silent skip.
    */
   readonly requireStackTransparency?: boolean;
+  /**
+   * 1.13.0: the `receipt_events` markers of the attested release whose VM signed this receipt (a stack VM's inner
+   * receipt, `verifyPeerReceipts`). A response rewrite policy this verifier does not know is UNSUPPORTED ("update
+   * gray-lane-verify") only when that release publishes its id here; otherwise the receipt FAILs, so a receipt cannot
+   * turn an answer it cannot tie into UNSUPPORTED by naming a policy no release published. Absent: none published.
+   */
+  readonly publishedReceiptEvents?: readonly string[];
 }
 
 /** What a `request.continuation_expanded` event records for a zero-retention continuation turn. */
@@ -661,7 +670,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     return result();
   }
 
-  const eventCompat = cryptoOk ? detectUnsupportedEvents(document.event_log) : null;
+  const eventCompat = cryptoOk ? detectUnsupportedEvents(document.event_log, new Set(options.publishedReceiptEvents ?? [])) : null;
   checks.push(...receiptChecks(verification, document, options, checkRawResponseBody, eventCompat));
   if (clientLeft && options.responseBytes !== undefined) checks.push(clientLeftRawCheck(options.responseBytes, state.responseBodyHash));
 
@@ -1495,7 +1504,7 @@ function stackChecks(
   const rewrites: LaneResponseRewrite[] = Array.isArray(rewritesValue)
     ? rewritesValue.map((entry) => {
         const seq = get(entry, "seq");
-        return { ...(typeof seq === "bigint" ? { seq: Number(seq) } : {}), op: "remove_member", path: String(get(entry, "path")), declaredIn: String(get(entry, "declared_in")) };
+        return { ...(typeof seq === "bigint" ? { seq: Number(seq) } : {}), op: get(entry, "op") === "fill_output" ? "fill_output" : "remove_member", path: String(get(entry, "path")), declaredIn: String(get(entry, "declared_in")) };
       })
     : [];
   const rewritesText = rewrites.map((rewrite) => `${rewrite.seq === undefined ? "" : `event ${rewrite.seq}: `}${rewrite.op} ${rewrite.path}`).join(", ");
@@ -1515,7 +1524,8 @@ function stackChecks(
       checks.push(fail("served_attempt", `a codex_terminal_response answers a Responses request, not ${protocol}`));
     }
   } else if (rewrites.length > 0) {
-    checks.push(pass("served_attempt", `attempt ${servedAttempt}: its upstream.response's answer with Gray's declared rewrites (gray-lane-response-rewrites-v1: ${rewritesText}); the bytes received tie it (response_served_attempt)`));
+    const policies = [...new Set(rewrites.map((rewrite) => rewrite.declaredIn))].join(", ");
+    checks.push(pass("served_attempt", `attempt ${servedAttempt}: its upstream.response's answer with Gray's declared rewrites (${policies}: ${rewritesText}); the bytes received tie it (response_served_attempt)`));
   } else if (served === undefined) {
     // A peer log (an entry's outer receipt): the attempt is a provider's VM's, whose inner receipt holds its upstream.response.
     checks.push(skip("served_attempt", `not checked here: a provider's VM answered attempt ${servedAttempt} over the peer hop, and its inner receipt ties the answer (--peers)`));
@@ -1745,12 +1755,15 @@ interface UnsupportedEventAnalysis {
  * this verifier does not know:
  * - unknown event kinds (never silently ignored);
  * - unknown translation policies (`request.translated.declared_in`);
- * - unknown refusal codes (`attempt.refused.code`, `relay_policy.refused.reason_code`).
+ * - unknown refusal codes (`attempt.refused.code`, `relay_policy.refused.reason_code`);
+ * - unknown response rewrite policies (`response.returned.rewrites[].declared_in`) that the signing VM's attested release
+ *   publishes in `receipt_events` (`published`); an unpublished one FAILs. Gray changed the answer under rules
+ *   this verifier cannot undo, so it cannot tie the answer to the vendor's, and says so rather than call it altered.
  *
  * Replaces only those unknown values with valid stand-ins and runs `checkEventLog` on the sanitized log
  * so any real structural/schema defect still produces `FAIL` rather than `UNSUPPORTED`.
  */
-function detectUnsupportedEvents(events: readonly Json[]): UnsupportedEventAnalysis | null {
+function detectUnsupportedEvents(events: readonly Json[], published: ReadonlySet<string>): UnsupportedEventAnalysis | null {
   const reasons: string[] = [];
   const sanitized: Json[] = [];
   let inAttempt = false;
@@ -1819,6 +1832,34 @@ function detectUnsupportedEvents(events: readonly Json[]): UnsupportedEventAnaly
       }
       inAttempt = false;
       forwardedInAttempt = false;
+    } else if (type === EVENT_RESPONSE_RETURNED) {
+      const rewrites = get(event, "rewrites");
+      if (Array.isArray(rewrites)) {
+        const future = (policy: Json | undefined): policy is string =>
+          typeof policy === "string" && FORWARD_COMPAT_ID_FORM.test(policy) && !(STACK_RESPONSE_REWRITE_POLICIES as readonly string[]).includes(policy);
+        const unknown = rewrites.map((entry) => get(entry, "declared_in")).filter(future);
+        // Only a policy the attested release publishes is a newer verifier's to undo; any other is not Gray's to name.
+        // An id must have the policy form too: the release's feature markers (relay_stack_v2) are listed beside them.
+        const unpublished = unknown.find((policy) => !STACK_RESPONSE_REWRITE_POLICY_ID_FORM.test(policy) || !published.has(policy));
+        if (unpublished !== undefined && malformedUnknown === null) {
+          const why = STACK_RESPONSE_REWRITE_POLICY_ID_FORM.test(unpublished)
+            ? "this verifier does not know it, and the signing VM's attested release lists no such receipt_events marker"
+            : "not a response rewrite policy id";
+          malformedUnknown = `event ${index} (response.returned) names a response rewrite policy its attested release does not publish: ${JSON.stringify(cleanToken(unpublished))} (${why})`;
+        }
+        if (unknown.length > 0) {
+          for (const policy of new Set(unknown)) reasons.push(`response rewrite policy ${cleanToken(policy)} in response.returned`);
+          // Each entry of an unknown policy stands in as a known one, so the rest of the log (and any malformed entry
+          // beside it) is still held to its shape.
+          const standIn = rewrites.map((entry) => {
+            if (!future(get(entry, "declared_in"))) return entry;
+            const seq = get(entry, "seq");
+            return { ...(seq === undefined ? {} : { seq }), op: "remove_member", path: "/usage/iterations", declared_in: STACK_RESPONSE_REWRITE_POLICIES[0] } as Json;
+          });
+          sanitized.push({ ...(event as JsonObject), rewrites: standIn });
+          continue;
+        }
+      }
     } else if (type === EVENT_ATTEMPT_STARTED) {
       inAttempt = true;
       forwardedInAttempt = false;

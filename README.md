@@ -1,6 +1,6 @@
-# gray-lane-verify 1.12.0 (v1.12.0-8523d9fd7347)
+# gray-lane-verify 1.13.0 (v1.13.0-ec9da40baa65)
 
-The source of `gray-lane-verify` 1.12.0, built from Gray's commit `8523d9fd73474ef2b877b827ae34348faba435b8`. gray-lane-verify checks one answer
+The source of `gray-lane-verify` 1.13.0, built from Gray's commit `ec9da40baa65bd561adc3f840bf8177ea0f2db30`. gray-lane-verify checks one answer
 from Gray's confidential entry in one command. It fetches the answer's signed receipt and checks the remote attestation
 of the confidential VM that signed it against Gray's signed release list. It then verifies the receipt under the keys
 that attestation shows. When a provider's confidential VM served the answer, it checks that VM's attestation and the
@@ -8,20 +8,20 @@ receipt the VM made, with every change Gray declared to the request and the answ
 
 gray-lane-verify is licensed under the Apache License, Version 2.0 (`LICENSE`, `NOTICE`).
 
-This tree holds exactly the 129 files that the published bundle `gray-lane-verify-1.12.0.mjs` and the image
-`ghcr.io/gray-ai-dev/gray-lane-verify:1.12.0` are built from, at the paths they have in Gray's repository, plus the files Gray
+This tree holds exactly the 130 files that the published bundle `gray-lane-verify-1.13.0.mjs` and the image
+`ghcr.io/gray-ai-dev/gray-lane-verify:1.13.0` are built from, at the paths they have in Gray's repository, plus the files Gray
 writes for each release: this README, `SOURCE.json`, `rebuild.sh`, `.gitignore`, `LICENSE` and `NOTICE`. Tests,
 documentation and Gray's other services are not included. Each release is one commit in this repository, and its
-parent is the release published before it, so `git diff <previous tag> v1.12.0-8523d9fd7347` shows the code that changed between
+parent is the release published before it, so `git diff <previous tag> v1.13.0-ec9da40baa65` shows the code that changed between
 the two.
 
 ## Get it
 
 | Form | Where |
 |-|-|
-| One file for Node 22 or later, no install step | `https://releases.gray.ai/lane-verify/1.12.0/gray-lane-verify-1.12.0.mjs`, with `.sha256` and `.sigstore.json` beside it, and `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES` in the same directory |
-| Container image | `ghcr.io/gray-ai-dev/gray-lane-verify:1.12.0`, also tagged `8523d9fd7347`; the same three files are in `/opt/gray-lane-verify/` |
-| Source | this repository, tag `v1.12.0-8523d9fd7347` |
+| One file for Node 22 or later, no install step | `https://releases.gray.ai/lane-verify/1.13.0/gray-lane-verify-1.13.0.mjs`, with `.sha256` and `.sigstore.json` beside it, and `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES` in the same directory |
+| Container image | `ghcr.io/gray-ai-dev/gray-lane-verify:1.13.0`, also tagged `ec9da40baa65`; the same three files are in `/opt/gray-lane-verify/` |
+| Source | this repository, tag `v1.13.0-ec9da40baa65` |
 
 Gray signs the file and the image with its release key, the cosign public key in
 `deploy/relay/kit/keys/gray-assistant-cosign.pub`. Its SHA-256 is
@@ -30,20 +30,20 @@ repositories. Check a download before you run it:
 
 ```sh
 cosign verify-blob --key gray-assistant-cosign.pub \
-  --bundle gray-lane-verify-1.12.0.mjs.sigstore.json gray-lane-verify-1.12.0.mjs
-deploy/relay/kit/cosign.sh verify-file gray-lane-verify-1.12.0.mjs
-deploy/relay/kit/cosign.sh verify-image ghcr.io/gray-ai-dev/gray-lane-verify:1.12.0
+  --bundle gray-lane-verify-1.13.0.mjs.sigstore.json gray-lane-verify-1.13.0.mjs
+deploy/relay/kit/cosign.sh verify-file gray-lane-verify-1.13.0.mjs
+deploy/relay/kit/cosign.sh verify-image ghcr.io/gray-ai-dev/gray-lane-verify:1.13.0
 ```
 
-`cosign.sh verify-image` prints the commit the image was signed as built from: it is `8523d9fd73474ef2b877b827ae34348faba435b8`.
-`node gray-lane-verify-1.12.0.mjs --version` prints the same commit.
+`cosign.sh verify-image` prints the commit the image was signed as built from: it is `ec9da40baa65bd561adc3f840bf8177ea0f2db30`.
+`node gray-lane-verify-1.13.0.mjs --version` prints the same commit.
 
 ## Run it
 
 ```sh
 export GRAY_API_KEY=...   # the key that made the request; read from the environment, never printed
-node gray-lane-verify-1.12.0.mjs check <x-receipt-id> --request request.json --response response.bin
-docker run --rm -v "$PWD:/work" -e GRAY_API_KEY ghcr.io/gray-ai-dev/gray-lane-verify:1.12.0 \
+node gray-lane-verify-1.13.0.mjs check <x-receipt-id> --request request.json --response response.bin
+docker run --rm -v "$PWD:/work" -e GRAY_API_KEY ghcr.io/gray-ai-dev/gray-lane-verify:1.13.0 \
   check <x-receipt-id> --request request.json --response response.bin
 ```
 
@@ -161,7 +161,7 @@ before 1.5.0 fail these receipts.
 
 ## What to review
 
-> Review this tree (and `git diff <the tag you run now> v1.12.0-8523d9fd7347`) for any way gray-lane-verify could print
+> Review this tree (and `git diff <the tag you run now> v1.13.0-ec9da40baa65`) for any way gray-lane-verify could print
 > `VERDICT: PASS` or exit 0 for an answer whose receipt, attestation or release list does not check out, or for one
 > whose receipt says it arrived through Gray's API (`aci/1+gray-api`), or could send
 > the API key anywhere other than the entry origin the user named or a replica that origin's answer named. Trace:
@@ -179,7 +179,7 @@ By default the tool writes nothing to disk (when `--collateral-cache` or `GRAY_C
 for the other) with the build commands of `deploy/lane-verify/release.sh`. It prints `rebuild.sh: bundle sha256:…`,
 which must equal the published `.sha256`, `rebuild.sh: notices sha256:…`, the published `THIRD_PARTY_NOTICES`', and
 `rebuild.sh: manifest sha256:…`, which must equal the published image's
-manifest for the same platform: `docker buildx imagetools inspect --raw ghcr.io/gray-ai-dev/gray-lane-verify:1.12.0` lists one
+manifest for the same platform: `docker buildx imagetools inspect --raw ghcr.io/gray-ai-dev/gray-lane-verify:1.13.0` lists one
 manifest per platform. Gray rebuilds this way from this tree before it publishes a tag, and does not publish when
 any of them differs.
 

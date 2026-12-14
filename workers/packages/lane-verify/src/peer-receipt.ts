@@ -754,6 +754,8 @@ async function checkPeer(
     expectedKeysetDigest: keysetDigest,
     ...(relayImage === null ? {} : { expectedRelayImage: relayImage }),
     ...(requireStackTransparency ? { requireStackTransparency: true } : {}),
+    // The response rewrite policies the VM's attested release publishes: an unknown one is UNSUPPORTED only if listed.
+    ...(verified.releaseEntry?.receipt_events ? { publishedReceiptEvents: verified.releaseEntry.receipt_events } : {}),
     ...(outerExpanded === null
       ? {}
       : {
