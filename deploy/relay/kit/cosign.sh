@@ -37,6 +37,12 @@ set -euo pipefail
 die() { echo "cosign.sh: $*" >&2; exit 2; }
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 KEY="$HERE/keys/gray-assistant-cosign.pub"
+# One private work directory for every temporary and error file, removed however the script ends: never a file beside
+# the tarball (its directory may be read-only) and never a predictable name in /tmp.
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/gray-cosign.XXXXXX") || { echo "cosign.sh: cannot create a temporary directory" >&2; exit 2; }
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # The pin: cosign v3.1.4 (2026-10-20). Each sha256 is the release's cosign_checksums.txt line, which matches the
 # digest GitHub lists for the asset.
@@ -64,7 +70,8 @@ cosign_path() {
     mkdir -p "$(dirname "$dir")"
     part=$(mktemp -d "$dir.part.XXXXXX")
     echo "cosign.sh: downloading cosign $COSIGN_VERSION ($platform) into $dir" >&2
-    if curl --fail --silent --show-error --location --retry 2 -o "$part/cosign" \
+    if curl --fail --silent --show-error --location --retry 2 --proto '=https' --proto-redir '=https' \
+        --connect-timeout 15 --max-time 120 -o "$part/cosign" \
         "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-$platform" \
       && [ "$(sha256_of "$part/cosign")" = "$digest" ]; then
       chmod 0755 "$part/cosign"
@@ -101,17 +108,16 @@ check_private_key() {
 }
 
 verify_image() { # <ref> -> prints image, digest, commit, version
-  local ref=$1 digest payload out
+  local ref=$1 payload out err
   need_key
-  out=$(mktemp)
+  out=$(mktemp "$WORK/verify.XXXXXX")
+  err=$(mktemp "$WORK/verify-err.XXXXXX")
   # `cosign verify` resolves a tag to its digest; the printed payload names the digest that was signed.
-  if ! cosign verify --key "$KEY" ${offline_verify[@]+"${offline_verify[@]}"} --output json "$ref" >"$out" 2>"$out.err"; then
-    cat "$out.err" >&2
-    rm -f "$out" "$out.err"
+  if ! cosign verify --key "$KEY" ${offline_verify[@]+"${offline_verify[@]}"} --output json "$ref" >"$out" 2>"$err"; then
+    cat "$err" >&2
     die "$ref: no valid signature by $KEY"
   fi
   payload=$(cat "$out")
-  rm -f "$out" "$out.err"
   python3 -I -c '
 import json, sys
 items = json.loads(sys.argv[1])
@@ -126,8 +132,10 @@ print(digests.pop(), commits.pop(), (versions.pop() if len(versions) == 1 else "
 }
 
 cmd_verify_image() {
-  local ref=${1:?verify-image needs an image reference} digest commit version
-  read -r digest commit version < <(verify_image "$ref")
+  local ref=${1:?verify-image needs an image reference} digest commit version signed
+  # Into a variable first: a refusal (exit 2) ends the script here, instead of `read` seeing no line.
+  signed=$(verify_image "$ref")
+  read -r digest commit version <<<"$signed"
   echo "image    ${ref%@*}@$digest"
   echo "commit   $commit"
   echo "version  $version"
@@ -136,14 +144,14 @@ cmd_verify_image() {
 }
 
 cmd_verify() {
-  local tarball=${1:?verify needs the kit tarball} bundle versions image commit digest signed_commit version conformance
+  local tarball=${1:?verify needs the kit tarball} bundle versions image commit digest signed_commit version conformance signed err
   [ -f "$tarball" ] || die "no file $tarball"
   bundle="$tarball.sigstore.json"
   [ -f "$bundle" ] || die "no signature $bundle: download it from beside the tarball"
   need_key
-  cosign verify-blob --key "$KEY" --bundle "$bundle" ${offline_verify[@]+"${offline_verify[@]}"} "$tarball" >/dev/null 2>"$bundle.err" \
-    || { cat "$bundle.err" >&2; rm -f "$bundle.err"; die "$tarball: the signature does not verify with $KEY"; }
-  rm -f "$bundle.err"
+  err=$(mktemp "$WORK/verify-blob-err.XXXXXX")
+  cosign verify-blob --key "$KEY" --bundle "$bundle" ${offline_verify[@]+"${offline_verify[@]}"} "$tarball" >/dev/null 2>"$err" \
+    || { cat "$err" >&2; die "$tarball: the signature does not verify with $KEY"; }
   echo "kit      $tarball"
   echo "sha256   $(sha256_of "$tarball")"
   echo "signer   $(signer)"
@@ -151,7 +159,8 @@ cmd_verify() {
   image=$(sed -n 's/^gray_assistant_image=//p' <<<"$versions")
   commit=$(sed -n 's/^gray_assistant_commit=//p' <<<"$versions")
   [[ $image =~ @sha256:[0-9a-f]{64}$ ]] || die "the kit's VERSIONS names no released gray-assistant image ($image)"
-  read -r digest signed_commit version < <(verify_image "$image")
+  signed=$(verify_image "$image")
+  read -r digest signed_commit version <<<"$signed"
   [ "$digest" = "${image##*@}" ] || die "$image: the signature covers $digest"
   [ -z "$commit" ] || [ "$signed_commit" = "$commit" ] \
     || die "$image is signed as built from $signed_commit, but the kit's VERSIONS says $commit"
@@ -162,7 +171,8 @@ cmd_verify() {
   conformance=$(sed -n 's/^conformance_image=//p' <<<"$versions")
   if [ -n "$conformance" ]; then
     [[ $conformance =~ @sha256:[0-9a-f]{64}$ ]] || die "the kit's VERSIONS names no released conformance image ($conformance)"
-    read -r digest signed_commit version < <(verify_image "$conformance")
+    signed=$(verify_image "$conformance")
+    read -r digest signed_commit version <<<"$signed"
     [ "$digest" = "${conformance##*@}" ] || die "$conformance: the signature covers $digest"
     echo "conformance $conformance"
     echo "commit   $signed_commit"
@@ -176,10 +186,9 @@ cmd_verify_file() {
   bundle="$file.sigstore.json"
   [ -f "$bundle" ] || die "no signature $bundle: download it from beside the file"
   need_key
-  err=$(mktemp)
+  err=$(mktemp "$WORK/verify-file-err.XXXXXX")
   cosign verify-blob --key "$KEY" --bundle "$bundle" ${offline_verify[@]+"${offline_verify[@]}"} "$file" >/dev/null 2>"$err" \
-    || { cat "$err" >&2; rm -f "$err"; die "$file: the signature does not verify with $KEY"; }
-  rm -f "$err"
+    || { cat "$err" >&2; die "$file: the signature does not verify with $KEY"; }
   sum=$(sha256_of "$file")
   if [ -f "$file.sha256" ]; then
     listed=$(cut -d' ' -f1 <"$file.sha256")

@@ -1715,7 +1715,8 @@ const PROVIDER_API_NOT_TEE = "provider_api_not_tee";
 /**
  * docs/design/one-address.md: the receipt says Gray took the customer's routing preference out of the body
  * (`remove_member /provider`), so the preference is in the received bytes and the verifier reads it. Where it asked for
- * verifiable routes (`provider.verifiable: true`), every attempt the receipt records must be at one: a route to an
+ * verifiable routes (`provider.trusted_hosts: true`, or `provider.verifiable: true`, its earlier name, which the gateway
+ * reads as the same preference since 2026-12-15), every attempt the receipt records must be at one: a route to an
  * official vendor from inside the VM, never a provider's own API (`upstream.verified` with `provider_api_not_tee`).
  * The preference's other members (`only`, `order`, ...) name routes the receipt does not, so they are not checked here,
  * and neither is a preference sent in the `x-gray-routing` header or stored as a key's default, which the receipt does
@@ -1730,7 +1731,10 @@ function routingPreferenceCheck(receivedBody: Uint8Array, events: readonly Json[
   }
   const provider = isObject(body) ? get(body, "provider") : undefined;
   if (provider === undefined) return fail("routing_preference", "the receipt removed /provider, but the received body has none");
-  if (!isObject(provider) || get(provider, "verifiable") !== true) return pass("routing_preference", "the body's routing preference asks for no verifiable route");
+  // Either name asks for it: a check that read one name only would pass a request sent under the other unchecked.
+  if (!isObject(provider) || (get(provider, "trusted_hosts") !== true && get(provider, "verifiable") !== true)) {
+    return pass("routing_preference", "the body's routing preference asks for no verifiable route");
+  }
   const unverifiable = findEvents(events, EVENT_UPSTREAM_VERIFIED).filter((event) => get(event, "reason") === PROVIDER_API_NOT_TEE);
   if (unverifiable.length > 0) {
     const host = get(unverifiable[0]!, "upstream_name");
