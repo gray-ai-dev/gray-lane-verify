@@ -184,3 +184,17 @@ export {
   type ChangeRefusalCode,
   type GrayRewriteOp,
 } from "./changes.ts";
+export {
+  BEDROCK_CONVERSE_DIALECT,
+  CONVERSE_FORBIDDEN_MEMBERS,
+  CONVERSE_REQUEST_MEMBERS,
+  DIALECT_ENCODERS,
+  GRAY_BEDROCK_CONVERSE_V1,
+  bedrockModelCommitment,
+  dialectEncoder,
+  encodeConverseV1,
+  type ConverseEncoding,
+  type ConverseRefusal,
+  type ConverseRefusalCode,
+  type DialectEncoder,
+} from "./bedrock-converse.ts";

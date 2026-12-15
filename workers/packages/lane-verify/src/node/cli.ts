@@ -1548,6 +1548,18 @@ function receiptMachine(input: {
             output_cap: receipt.translation.output_cap,
           },
         }),
+    // A request sent in its endpoint's dialect (`request.dialect`): only on a receipt that names one. The dialect and
+    // encoder are closed vocabularies, the dropped names lower-case identifiers and the commitment hex (the event's schema).
+    ...(receipt?.dialect === null || receipt?.dialect === undefined
+      ? {}
+      : {
+          dialect: {
+            dialect: receipt.dialect.dialect,
+            declared_in: safeToken(receipt.dialect.declared_in),
+            dropped: [...receipt.dialect.dropped],
+            upstream_model_commitment: receipt.dialect.upstream_model_commitment,
+          },
+        }),
     appended: (receipt?.appended ?? []).map((append) => ({
       // Template ids are attacker-controlled signed data; a token-only form keeps a fake verdict
       // out of the machine JSON as well as out of the printed transcript.
@@ -2160,6 +2172,16 @@ function printCheckSummary(input: {
     out(`  translated your request, by Gray from ${translation.from} to ${translation.to}${cap}, dropped: ${translation.dropped.length === 0 ? "none" : translation.dropped.join(", ")}; `
       + "the forwarded body is exactly that translation of your bytes with Gray's declared ops, replayed here with the same open-source code\n");
     out(`  translated the answer, back to ${translation.from}: not replayed; the receipt hashes the answer as you received it, and a receipt of a provider's API carries no digest of the provider's answer\n`);
+  }
+  const dialect = input.receipt.dialect;
+  if (dialect !== null) {
+    // The replay is claimed only when it ran and passed: a receipt of an expanded continuation encodes a body sealed in the entry.
+    const replayed = input.receipt.checks.find((check) => check.id === "forwarded_body_hash")?.status === "pass";
+    out(`  dialect    Gray sent your request to the provider's API in the ${dialect.dialect} dialect (${dialect.declared_in}), dropped: ${dialect.dropped.length === 0 ? "none" : dialect.dropped.join(", ")}; `
+      + (replayed
+        ? "the forwarded body is exactly that encoding of your bytes with Gray's declared ops, replayed here with the same open-source code. "
+        : "forwarded body not replayed (encodes the expanded body, which stays sealed in the entry). ")
+      + `The provider's model is named only by its commitment ${dialect.upstream_model_commitment}; converting the provider's answer back is not replayed\n`);
   }
   out(`  answer     ${input.responseGiven ? "the bytes you received match what the receipt records" : "not compared: pass --response <the raw bytes you received> to compare them"}\n`);
   if (input.receipt.arrival === RECEIPT_ARRIVAL_GRAY_API) {

@@ -101,6 +101,7 @@ import {
   EVENT_RELAY_STACK_FEED_INCOMPLETE,
   EVENT_RELAY_STACK_MODEL,
   EVENT_REQUEST_CONTINUATION_EXPANDED,
+  EVENT_REQUEST_DIALECT,
   EVENT_REQUEST_FORWARDED,
   EVENT_REQUEST_MODIFIED,
   EVENT_REQUEST_RECEIVED,
@@ -139,6 +140,7 @@ import {
   relayStackChangesOverflowSchema,
   relayStackModelSchema,
   requestContinuationExpandedSchema,
+  requestDialectSchema,
   requestModifiedSchema,
   requestTranslatedSchema,
   sealKeyset,
@@ -155,6 +157,7 @@ import {
   type SealedKeyset,
   type StackTlsHello,
   type TranslatedApi,
+  type UpstreamDialect,
   type WorkloadKeyset,
 } from "@gray/attest";
 import {
@@ -163,6 +166,7 @@ import {
   GRAY_LANE_REWRITES_V2_TEXT,
   HEADER_DROPPED,
   StackEventDigester,
+  dialectEncoder,
   formBodyBoundary,
   isLaneProtocol,
   isPositionForProtocol,
@@ -360,6 +364,12 @@ export interface ResponseReceiptVerification {
    */
   readonly translation: ReceiptTranslation | null;
   /**
+   * The dialect the receipt names (`request.dialect`): Gray sent the request to the provider's API in its own dialect
+   * (an Amazon Bedrock Converse body), encoded from the Responses body by the frozen encoder it names. Null for a
+   * receipt that names none.
+   */
+  readonly dialect: ReceiptDialect | null;
+  /**
    * Zero-retention continuation expansion (`request.continuation_expanded`) applied inside the attested entry TEE.
    * Null when the receipt carries no such event.
    */
@@ -380,6 +390,16 @@ export interface ReceiptTranslation {
   readonly dropped: readonly string[];
   /** The output cap Gray wrote into the translated body, or null when it wrote none. */
   readonly output_cap: bigint | null;
+}
+
+/** What a dialect receipt's `request.dialect` says, as the receipt records it (the checks say whether it replays). */
+export interface ReceiptDialect {
+  readonly dialect: UpstreamDialect;
+  readonly declared_in: string;
+  /** The customer's fields the encoded request does not carry, by name, sorted. */
+  readonly dropped: readonly string[];
+  /** The salted commitment to the route's upstream model (@gray/lane `bedrockModelCommitment`); the receipt names no ARN. */
+  readonly upstream_model_commitment: string;
 }
 
 /** One upstream attempt of a relay-stack receipt, as the receipt records it. */
@@ -518,6 +538,7 @@ export async function verifyResponseReceiptText(text: string, options: VerifyRes
     relayImage: null,
     arrival: null,
     translation: null,
+    dialect: null,
     continuationExpanded: null,
     partialResponse: null,
     partialReason: null,
@@ -556,6 +577,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     relayImage: null as string | null,
     arrival: null as string | null,
     translation: null as ReceiptTranslation | null,
+    dialect: null as ReceiptDialect | null,
     continuationExpanded: null as ReceiptContinuationExpanded | null,
     partialResponse: null as PartialResponse | null,
     partialReason: null as PartialReason | null,
@@ -711,6 +733,16 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     checks.push(pass("protocol", state.protocol));
     if (options.expectedRelayImage !== undefined) checks.push(relayImageCheck(document.relay_image, options.expectedRelayImage));
     translationChecks({ document, at: translatedAt, protocol: state.protocol, forwardedHash: state.forwardedBodyHash, options, checks, state });
+    return result();
+  }
+  // A request the entry sent in its endpoint's own dialect (an Amazon Bedrock Converse body). The event-log check held
+  // the event to once, in a single-forward log, after every request.modified and before request.forwarded, with no
+  // relay policy and no translation.
+  const dialectAt = document.event_log.findIndex((event) => eventType(event) === EVENT_REQUEST_DIALECT);
+  if (dialectAt >= 0) {
+    checks.push(pass("protocol", state.protocol));
+    if (options.expectedRelayImage !== undefined) checks.push(relayImageCheck(document.relay_image, options.expectedRelayImage));
+    dialectChecks({ document, at: dialectAt, protocol: state.protocol, forwardedHash: state.forwardedBodyHash, continuationExpanded, options, checks, state });
     return result();
   }
   if (state.protocol === "gemini") {
@@ -1045,6 +1077,115 @@ function standardApiChecks(input: {
   else if (bodyHash(replayed) === forwardedHash) checks.push(pass("forwarded_body_hash", `${forwardedHash} = SHA-256(${what})`));
   else checks.push(fail("forwarded_body_hash", `${forwardedHash} is not SHA-256(${what}), which is ${bodyHash(replayed)}`));
   return modified;
+}
+
+/**
+ * A dialect receipt's content check (`request.dialect`, the Bedrock design adjustments, section 3 item 8): the forwarded
+ * hash must be SHA-256 of `E(F)`, where `F` is the Responses body Gray would forward to any other Responses route (your
+ * body, or the continuation's expansion when you supply it, with Gray's declared ops) and `E` the frozen encoder the
+ * event names (@gray/lane `DIALECT_ENCODERS`). The event's `dropped` must be the encoder's; every attempt went to a
+ * provider's own API (`provider_api_not_tee`). The answer's conversion back is not replayed: `response.returned` hashes
+ * the bytes you got, as on every endpoint route's receipt. The route's upstream model is named by its commitment only.
+ */
+function dialectChecks(input: {
+  readonly document: ReceiptDocument;
+  readonly at: number;
+  readonly protocol: ReceiptProtocol;
+  readonly forwardedHash: string | null;
+  readonly continuationExpanded: ReceiptContinuationExpanded | null;
+  readonly options: VerifyResponseReceiptOptions;
+  readonly checks: ReceiptCheck[];
+  readonly state: { dialect: ReceiptDialect | null; modified: RequestModifiedEvent[] };
+}): void {
+  const { document, at, protocol, options, checks } = input;
+  const events = document.event_log;
+  const parsed = requestDialectSchema.safeParse(events[at]);
+  if (!parsed.success) {
+    checks.push(fail("dialect", parsed.error.issues.map((issue) => issue.message).join("; ")));
+    return;
+  }
+  const event = parsed.data;
+  input.state.dialect = { dialect: event.dialect, declared_in: event.declared_in, dropped: [...event.dropped], upstream_model_commitment: event.upstream_model_commitment };
+  // A Converse body is encoded from a Responses body: the dialect is a Responses route's.
+  if (protocolForEndpoint(document.endpoint) !== "open_ai_responses") {
+    checks.push(fail("dialect", `the receipt names the ${event.dialect} dialect, which Gray uses on an open_ai_responses route only, but its endpoint ${JSON.stringify(document.endpoint)} is not one`));
+    return;
+  }
+  if (protocol !== "open_ai_responses") {
+    checks.push(fail("dialect", `the receipt names the ${event.dialect} dialect for open_ai_responses, not ${protocol} (--protocol)`));
+    return;
+  }
+  const encoder = dialectEncoder(event.declared_in);
+  if (encoder === null) {
+    checks.push(fail("dialect", `the receipt names the encoder ${event.declared_in}, which this verifier does not carry`));
+    return;
+  }
+  checks.push(pass("dialect", `Gray sent the request in the ${event.dialect} dialect (${event.declared_in}); the upstream model is committed as ${event.upstream_model_commitment}`));
+  if (findEvent(events, EVENT_RELAY_POLICY_APPLIED) !== undefined || findEvent(events, EVENT_RELAY_POLICY_REFUSED) !== undefined) {
+    checks.push(fail("dialect", "a dialect receipt carries a relay_policy event: Gray uses a dialect for endpoint routes only"));
+    return;
+  }
+
+  const modified: RequestModifiedEvent[] = [];
+  for (const raw of findEvents(events, EVENT_REQUEST_MODIFIED)) {
+    const parsedModified = requestModifiedSchema.safeParse(raw);
+    if (!parsedModified.success) {
+      checks.push(fail("request_modified", parsedModified.error.issues.map((issue) => issue.message).join("; ")));
+      return;
+    }
+    modified.push(parsedModified.data as RequestModifiedEvent);
+  }
+  input.state.modified = modified;
+  if (modified.length > 0) checks.push(pass("request_modified", `${modified.length} declared op(s) on the Responses body`));
+  if (modified.some((op) => op.op === "remove_member" && op.path === "/provider")) checks.push(routingPreferenceCheck(options.receivedBody, events));
+
+  const upstreams = findEvents(events, EVENT_UPSTREAM_VERIFIED);
+  const elsewhere = upstreams.find((upstream) => get(upstream, "reason") !== PROVIDER_API_NOT_TEE);
+  if (upstreams.length === 0) {
+    checks.push(fail("dialect_route", "the receipt records no upstream.verified, so no provider's API: Gray uses a dialect for a provider's own API only"));
+  } else if (elsewhere !== undefined) {
+    const reason = get(elsewhere, "reason");
+    checks.push(fail("dialect_route", `Gray uses a dialect for a provider's own API only (${PROVIDER_API_NOT_TEE}), but an attempt's upstream.verified reason is ${typeof reason === "string" ? reason : "(none)"}`));
+  } else {
+    const host = get(upstreams[0]!, "upstream_name");
+    checks.push(pass("dialect_route", `the request went to a provider's own API${typeof host === "string" ? ` (${host})` : ""}`));
+  }
+
+  const forwardedHash = input.forwardedHash;
+  if (forwardedHash === null) {
+    checks.push(fail("request_forwarded_hash", "a non-refused receipt must carry request.forwarded"));
+    return;
+  }
+  // F: the continuation's expansion when the receipt names one (its bytes stay sealed in the entry unless you supply
+  // them), else your own body; then Gray's declared ops, as on every Responses receipt.
+  let base: Uint8Array | undefined = options.receivedBody;
+  let baseName = "your body";
+  if (input.continuationExpanded !== null) {
+    base = options.expandedBody;
+    baseName = "the expanded body";
+    if (base === undefined) {
+      checks.push(skip("forwarded_body_hash", `not compared: ${forwardedHash} encodes the expanded body ${input.continuationExpanded.expanded_body_sha256}, which stays sealed in the entry, so it is not replayed`));
+      return;
+    }
+  }
+  const policy = textPolicyOf(modified);
+  const responses = modified.length === 0 ? base : replayForwarded(base, "open_ai_responses", modified, [], policy);
+  if (responses === null) {
+    checks.push(fail("forwarded_body_hash", `${forwardedHash} is not checked: Gray's declared ops do not replay on ${baseName}`));
+    return;
+  }
+  const encoded = encoder(responses);
+  if (!encoded.ok) {
+    checks.push(fail("forwarded_body_hash", `${forwardedHash} is not checked: ${event.declared_in} refuses ${baseName} (${encoded.code} at ${encoded.param === "" ? "the body" : encoded.param})`));
+    return;
+  }
+  const what = `${event.declared_in}(${modified.length} declared op(s) on ${baseName})`;
+  const actual = bodyHash(encoded.bytes);
+  if (actual === forwardedHash) checks.push(pass("forwarded_body_hash", `${forwardedHash} = SHA-256(${what})`));
+  else checks.push(fail("forwarded_body_hash", `${forwardedHash} is not SHA-256(${what}), which is ${actual}`));
+  const same = encoded.dropped.length === event.dropped.length && encoded.dropped.every((name, i) => name === event.dropped[i]);
+  if (same) checks.push(pass("dialect_dropped", encoded.dropped.length === 0 ? "the encoded body carries every field of yours" : `the encoder drops ${encoded.dropped.join(", ")}`));
+  else checks.push(fail("dialect_dropped", `the receipt lists [${event.dropped.join(", ")}] as dropped; the encoder drops [${encoded.dropped.join(", ")}]`));
 }
 
 /**
