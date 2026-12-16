@@ -77,7 +77,9 @@
  * turns or Responses requests using `namespace` tools, offline `web_search` with `external_web_access: false`, or
  * function `defer_loading: false`), `gray-lane-translation-v5` (signed for Responses requests carrying a `web_search`
  * that may search the web, Messages requests carrying `context_management`, Gemini requests carrying
- * `functionResponse.parts`, and tool results carrying images sent to a Chat or Gemini upstream), or
+ * `functionResponse.parts`, and tool results carrying images sent to a Chat or Gemini upstream),
+ * `gray-lane-translation-v6` (signed for standalone Anthropic `output_config.effort` without `thinking` and disabled
+ * reasoning on verified non-mandatory GPT-5.4+/5.5/5.6/6.x models), or
  * `gray-lane-translation-v1` (signed by earlier entries), each replayed with its own frozen rules. A receipt is
  * replayed under the translation it names and no other.
  * The forwarded hash must be that replay's, the event's `from` the
