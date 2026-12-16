@@ -3,6 +3,7 @@
  * that the gateway (inside the TEE) and the customer's verifier both run.
  *
  * A. `checkOfficialUpstream` — a lane request may only go to an official vendor origin.
+ *    `trustedHostOf` — the trusted-host registry: which host id (`official`, a specialist's) a URL's host is.
  * B. `createTemplateRegistry`, `selectAppends`, `appendTemplates` (`F`), `verifyForwarded` — a relay
  *    may only add text it registered ahead of time, at the one position its template names, and the
  *    customer can recompute the exact forwarded bytes from their own request plus the receipt.
@@ -64,7 +65,28 @@ export {
   type TranslationReplay,
   type TranslationSpec,
 } from "./translation.ts";
-export { checkOfficialUpstream, type OfficialOrigin, type OfficialVendor, type OriginRefusalCode } from "./origin.ts";
+export {
+  OFFICIAL_ORIGINS,
+  checkOfficialUpstream,
+  checkUpstreamUrl,
+  type OfficialOrigin,
+  type OfficialOriginRow,
+  type OfficialVendor,
+  type OriginRefusalCode,
+  type UpstreamUrl,
+  type UpstreamUrlRefusalCode,
+} from "./origin.ts";
+export {
+  OFFICIAL_HOST_ID,
+  TRUSTED_HOST_REGISTRY,
+  modelPublisher,
+  officialFor,
+  trustedHostByName,
+  trustedHostOf,
+  type TrustedHost,
+  type TrustedHostMatch,
+  type TrustedHostRow,
+} from "./trusted-hosts.ts";
 export {
   LANE_STACK_VENDORS,
   OPENAI_COMPATIBLE_VENDORS,
@@ -163,6 +185,7 @@ export {
   type StackRewritten,
 } from "./response-rewrites.ts";
 export { GRAY_CLIENT_HEADER, RESPONSE_REWRITES_V2_LANE_VERIFY, grayClientMarker, markerKnowsResponseRewritesV2, markerLaneVerifyVersion } from "./client-marker.ts";
+export { BEDROCK_REGIONS, isBedrockRuntimeHost } from "./bedrock-regions.ts";
 export {
   MAX_VIDEO_PROVIDER_ID_LENGTH,
   VIDEO_OBJECT_MAX_DEPTH,

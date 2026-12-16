@@ -161,6 +161,7 @@ import {
   type WorkloadKeyset,
 } from "@gray/attest";
 import {
+  isBedrockRuntimeHost,
   GRAY_LANE_REWRITES_V1,
   GRAY_LANE_REWRITES_V2,
   GRAY_LANE_REWRITES_V2_TEXT,
@@ -1857,8 +1858,12 @@ const PROVIDER_API_NOT_TEE = "provider_api_not_tee";
  * docs/design/one-address.md: the receipt says Gray took the customer's routing preference out of the body
  * (`remove_member /provider`), so the preference is in the received bytes and the verifier reads it. Where it asked for
  * verifiable routes (`provider.trusted_hosts: true`, or `provider.verifiable: true`, its earlier name, which the gateway
- * reads as the same preference since 2026-12-15), every attempt the receipt records must be at one: a route to an
- * official vendor from inside the VM, never a provider's own API (`upstream.verified` with `provider_api_not_tee`).
+ * reads as the same preference since 2026-12-15), every attempt the receipt records must be at a trusted host: a route
+ * to an official vendor from inside the VM, or an AWS Bedrock runtime host (`bedrock-runtime.<region>.amazonaws.com`,
+ * a listed region; @gray/lane `isBedrockRuntimeHost`), which the owner put in the same tier on 2026-12-16. Any other
+ * provider's own API (`upstream.verified` with `provider_api_not_tee`) fails. The Bedrock host is the one the VM's
+ * egress dialed and verified; whether that endpoint had passed Gray's model invocation logging check when it was
+ * chosen is Gray's routing decision, which the receipt does not record, so this check cannot see it.
  * The preference's other members (`only`, `order`, ...) name routes the receipt does not, so they are not checked here,
  * and neither is a preference sent in the `x-gray-routing` header or stored as a key's default, which the receipt does
  * not carry.
@@ -1876,9 +1881,13 @@ function routingPreferenceCheck(receivedBody: Uint8Array, events: readonly Json[
   if (!isObject(provider) || (get(provider, "trusted_hosts") !== true && get(provider, "verifiable") !== true)) {
     return pass("routing_preference", "the body's routing preference asks for no verifiable route");
   }
-  const unverifiable = findEvents(events, EVENT_UPSTREAM_VERIFIED).filter((event) => get(event, "reason") === PROVIDER_API_NOT_TEE);
-  if (unverifiable.length > 0) {
-    const host = get(unverifiable[0]!, "upstream_name");
+  const untrusted = findEvents(events, EVENT_UPSTREAM_VERIFIED).filter((event) => {
+    if (get(event, "reason") !== PROVIDER_API_NOT_TEE) return false;
+    const host = get(event, "upstream_name");
+    return typeof host !== "string" || !isBedrockRuntimeHost(host);
+  });
+  if (untrusted.length > 0) {
+    const host = get(untrusted[0]!, "upstream_name");
     return fail("routing_preference", `the body asked for verifiable routes, but an attempt went to a provider's API${typeof host === "string" ? ` (${host})` : ""}`);
   }
   return pass("routing_preference", "the body asked for verifiable routes, and every attempt the receipt records is at one");
