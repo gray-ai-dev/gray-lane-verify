@@ -79,8 +79,10 @@
  * that may search the web, Messages requests carrying `context_management`, Gemini requests carrying
  * `functionResponse.parts`, and tool results carrying images sent to a Chat or Gemini upstream),
  * `gray-lane-translation-v6` (signed for standalone Anthropic `output_config.effort` without `thinking` and disabled
- * reasoning on verified non-mandatory GPT-5.4+/5.5/5.6/6.x models), or
- * `gray-lane-translation-v1` (signed by earlier entries), each replayed with its own frozen rules. A receipt is
+ * reasoning on verified non-mandatory GPT-5.4+/5.5/5.6/6.x models), `gray-lane-translation-v7` (signed for Responses
+ * freeform `custom` tools, Anthropic adaptive thinking on Claude 4.7+/5.x/Fable/Mythos models, legacy Anthropic
+ * placeholder `max_tokens` preservation, Chat leading-system / consecutive-user merging, and mid-turn system folding),
+ * or `gray-lane-translation-v1` (signed by earlier entries), each replayed with its own frozen rules. A receipt is
  * replayed under the translation it names and no other.
  * The forwarded hash must be that replay's, the event's `from` the
  * API the receipt's endpoint names, its `dropped` the replay's names plus at most the client headers the receipt cannot
