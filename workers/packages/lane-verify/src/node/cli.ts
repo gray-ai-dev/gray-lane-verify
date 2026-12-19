@@ -192,13 +192,14 @@
  * a receipt version, translation policy, refusal code, or event kind this version of gray-lane-verify does not know.
  */
 import { randomBytes } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { parseAttestationReportText, parseReceiptText, RECEIPT_ARRIVAL_GRAY_API, type RelayStackChanges, type RelayStackChangesOverflow, type SealedKeyset } from "@gray/attest";
-import { isObject, parseStrict, toJsonString, type Json, type JsonObject } from "@gray/json";
+import { parseAttestationReportText, parseReceiptText, RECEIPT_ARRIVAL_GRAY_API, sha256BareHex, utf8Bytes, type RelayStackChanges, type RelayStackChangesOverflow, type SealedKeyset } from "@gray/attest";
+import { get, isObject, parseStrict, toJsonString, type Json, type JsonObject } from "@gray/json";
 import { isRewriteApi } from "@gray/lane";
 import type { AttestationVerification, QuoteVerifier, VerifyCheck } from "../attestation.ts";
+import { ATTESTED_SESSION_VERSION, SESSION_ID_PATTERN, type VerifiedAttestedUpstream } from "../c8s/session.ts";
 import { LANE_ORIGIN_HEADER, readLaneOrigin } from "../lane-origin.ts";
 import { mergePartialReason, verifyResponseReceiptText, type PartialReason, type ReceiptCheck, type ReceiptProtocol, type StackReceiptSummary, type TemplateText } from "../receipt.ts";
 import type { PeerReleaseList } from "../peer.ts";
@@ -229,6 +230,7 @@ import {
   expectedRelayImageFor,
   fetchAndVerifyPeers,
   fetchAttestationFromOrigin,
+  fetchAttestedSessionWithWait,
   joinedReceipt,
   messageOf,
   olderBootOf,
@@ -236,6 +238,7 @@ import {
   peersFailed,
   receiptBootOf,
   receiptOutcome,
+  reconcileUnverifiedAttestedSessionChecks,
   runCheckCore,
   createGuardedKeyedTransport,
   isKeyedDispatchExpiredError,
@@ -437,14 +440,14 @@ function usage(): string {
     "            | --boot-report <file>)",
     "           --allow <release-list.json> --release-key <64 hex> [--accept-os-unpinned]",
     "           [--allow-freshness <file> --freshness-key <64 hex>]",
-    "           [--response <raw response file>] [--templates <texts.json>]",
+    "           [--response <raw response file>] [--templates <texts.json>] [--sessions <sessions.json>]",
     "           [--protocol <anthropic_messages|open_ai_chat|open_ai_responses|gemini|...>]",
     "           [--peers --allow-stack <stack release-list.json> [--allow-stack-freshness <file>] [--provider-key <64 hex>] [--wait <seconds>]]",
     "           [--ca <pem>] [--now <unix>] [--pccs <url>] [--collateral-cache <dir>] [--verifier-module <file>]",
     "       gray-lane-verify check (<receipt id> | --receipt <receipt.json>) --request <body file>",
     "           [--boot-report <file>, with --receipt]",
     "           [--origin <entry origin>] [--lane-origin <url>] [--response <raw response file>] [--wait <seconds>]",
-    "           [--templates <texts.json>] [--protocol <...>] [--accept-os-unpinned]",
+    "           [--templates <texts.json>] [--sessions <sessions.json>] [--protocol <...>] [--accept-os-unpinned]",
     "           [--allow <file or URL> --release-key <64 hex> [--allow-freshness <file or URL> --freshness-key <64 hex>]]",
     "           [--allow-stack <file or URL> [--allow-stack-freshness <file or URL>]] [--provider-key <64 hex>]",
     "           [--ca <pem>] [--now <unix>] [--pccs <url>] [--collateral-cache <dir>] [--verifier-module <file>]",
@@ -510,6 +513,10 @@ function usage(): string {
     "                          (--allow, a file) it checks a receipt after the entry's 30 days or after",
     "                          the entry moved to another app id. The stored collateral must still have",
     "                          been checked at most two days before the receipt was served",
+    "  --sessions <file>       pre-supplied attested upstream session document(s) for offline verification",
+    "                          or local overrides: either one raw canonical c8s-session/1 JSON file or a",
+    "                          JSON object mapping 64-hex session_id to its canonical JSON string (raw",
+    "                          bytes are never re-serialized)",
     "",
     "  --pccs <url>            Intel PCS/PCCS base URL (https only; defaults to GRAY_PCCS_URL, else Intel PCS)",
     "  --collateral-cache <dir>  cache verified DCAP collateral on disk until its signed nextUpdate",
@@ -1023,7 +1030,7 @@ function emitKeyedExpiryFailure(input: {
 }
 
 async function receiptCommand(args: ParsedArgs): Promise<number> {
-  assertFlags(args, ["request", "origin", "lane-origin", "report", "nonce", "boot-report", "allow", "accept-os-unpinned", "release-key", "allow-freshness", "freshness-key", "response", "templates", "protocol", "ca", "now", "pccs", "collateral-cache", "verifier-module", "peers", "allow-stack", "allow-stack-freshness", "provider-key", "wait"]);
+  assertFlags(args, ["request", "origin", "lane-origin", "report", "nonce", "boot-report", "allow", "accept-os-unpinned", "release-key", "allow-freshness", "freshness-key", "response", "templates", "sessions", "protocol", "ca", "now", "pccs", "collateral-cache", "verifier-module", "peers", "allow-stack", "allow-stack-freshness", "provider-key", "wait"]);
   if (args.positional.length !== 1) throw new UsageError("receipt needs exactly one receipt file");
   const receiptPath = args.positional[0] as string;
   const receiptText = readText(receiptPath, "receipt");
@@ -1054,6 +1061,7 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
   const peerFlags = readPeerFlags(args, origin, pins);
   const waitS = args.flags.has("wait") ? parseWait(args.flags.get("wait") as string) : DEFAULT_WAIT_S;
   const ca = args.flags.has("ca") ? readText(args.flags.get("ca") as string, "CA certificate") : undefined;
+  const attestedSessions = args.flags.has("sessions") ? loadAttestedSessionsFile(args.flags.get("sessions") as string) : undefined;
   const clock = makeCommandClock(args);
   const nowSecs = clock.startSecs;
   if (pins.releaseKey === null) throw new UsageError("--allow needs --release-key <64 hex>: the signed release list Gray publishes");
@@ -1160,16 +1168,36 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
   // as the independent expectations (F-02, F-03). S55: and its relay image the attested boot's.
   const relayImage = await expectedRelayImageFor(used);
   const requireStackTransparency = releaseRequiresStackTransparency(releaseEntryForCompose(release, used.verification.composeHash));
-  const receipt = await verifyResponseReceiptText(receiptText, {
+  let sessionWaitedS = 0;
+  const rawReceipt = await verifyResponseReceiptText(receiptText, {
     receivedBody,
     templates,
     keyset,
     expectedKeysetDigest: keyset.digest,
+    attestedUpstreams: release.attestedUpstreams,
+    ...(attestedSessions === undefined ? {} : { attestedSessions }),
+    ...(origin !== null && attestedOk
+      ? {
+          fetchAttestedSession: (sessionId: string) =>
+            fetchAttestedSessionWithWait(guardedReceiptNet.transport, {
+              origin,
+              sessionId,
+              ca,
+              waitS: Math.max(waitS - (stored?.waitedS ?? 0) - sessionWaitedS, 0),
+              nowMs: () => Number(clock.now()) * 1000,
+              onWait: (seconds) => {
+                sessionWaitedS += seconds;
+              },
+              ...(live?.verification.tlsSpkiSha256 ? { expectedSpkiSha256: live.verification.tlsSpkiSha256 } : {}),
+            }),
+        }
+      : {}),
     ...(relayImage === undefined ? {} : { expectedRelayImage: relayImage }),
     ...(requireStackTransparency ? { requireStackTransparency: true } : {}),
     ...(responseBytes === undefined ? {} : { responseBytes }),
     ...(protocol === undefined ? {} : { protocol }),
   });
+  const receipt = reconcileUnverifiedAttestedSessionChecks(rawReceipt, attestationCollateralUnreachable);
 
   let peers: PeerReceiptsVerification | null;
   try {
@@ -1177,8 +1205,8 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
       ? null
       : await peerChecks({
           transport: guardedReceiptNet.transport,
-          // What the stored report's fetch left of --wait.
-          flags: { ...peerFlags, waitS: Math.max(peerFlags.waitS - (stored?.waitedS ?? 0), 0) },
+          // What the stored report's and attested session fetches left of --wait.
+          flags: { ...peerFlags, waitS: Math.max(peerFlags.waitS - (stored?.waitedS ?? 0) - sessionWaitedS, 0) },
           origin,
           receiptText,
           receipt,
@@ -1236,9 +1264,14 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
   }
   printChecks(shown.checks);
   if (peers !== null) printChecks(peers.checks);
+  const showAttestedUpstreams =
+    attestedOk &&
+    (outcome.code === 0 || outcome.code === EXIT_NOT_END_TO_END || outcome.code === EXIT_PARTIAL) &&
+    receipt.attestedUpstreams.length > 0;
+  if (showAttestedUpstreams) printAttestedUpstreams(receipt.attestedUpstreams);
   out(`VERDICT: ${outcome.verdict}\n`);
   const machine: JsonObject = {
-    ...withLaneOrigin(receiptMachine({ attested: used, attestedOk, pins, receipt: shown, note, extra: stored?.checks ?? [], failureSource: failedAttestation }), laneOrigin),
+    ...withLaneOrigin(receiptMachine({ attested: used, attestedOk, pins, receipt: shown, note, extra: stored?.checks ?? [], failureSource: failedAttestation, includeAttestedUpstreams: showAttestedUpstreams }), laneOrigin),
     ...(stored === null || stored.machine === null ? {} : { stored_attestation: stored.machine }),
     ...(outcome.collateralUnreachable ? { verdict: outcome.verdict, collateral_unreachable: true } : {}),
     ...(outcome.code === EXIT_UNSUPPORTED ? { verdict: UNSUPPORTED_VERDICT } : {}),
@@ -1498,6 +1531,28 @@ async function storedFor(input: {
   });
 }
 
+function printAttestedUpstreams(upstreams: readonly VerifiedAttestedUpstream[]): void {
+  for (const upstream of upstreams) {
+    out(
+      `attested_upstream: cluster=${safeToken(upstream.providerCluster)} anchor=${safeToken(upstream.anchorId)} model=${transcriptText(upstream.modelId)} seq=${String(upstream.logSeq)} session=${safeToken(upstream.sessionId)}\n`,
+    );
+  }
+}
+
+function attestedUpstreamsMachine(upstreams: readonly VerifiedAttestedUpstream[]): Json {
+  return upstreams.map((upstream) => ({
+    session_id: safeToken(upstream.sessionId),
+    provider_cluster: safeToken(upstream.providerCluster),
+    model_id: transcriptText(upstream.modelId),
+    anchor_id: safeToken(upstream.anchorId),
+    log_genesis: safeToken(upstream.logGenesis),
+    log_seq: BigInt(upstream.logSeq),
+    anchor_set_digest: safeToken(upstream.anchorSetDigest),
+    not_before_ms: BigInt(upstream.notBeforeMs),
+    not_after_ms: BigInt(upstream.notAfterMs),
+  })) as unknown as Json;
+}
+
 function receiptMachine(input: {
   readonly attested: AttestedKeyset;
   readonly attestedOk: boolean;
@@ -1508,6 +1563,8 @@ function receiptMachine(input: {
   readonly extra?: readonly CheckLine[];
   /** When `attestedOk` is false because live attestation failed while a stored report succeeded, report the live failure. */
   readonly failureSource?: AttestedKeyset;
+  /** Emit verdict-level `attested_upstreams` metadata only on non-failing verdicts when verified upstreams are present. */
+  readonly includeAttestedUpstreams?: boolean;
 }): JsonObject {
   const verification = input.attested.verification;
   const failed = input.failureSource ?? input.attested;
@@ -1580,6 +1637,9 @@ function receiptMachine(input: {
     // A relay-stack receipt's attempts (S26). Ids are schema-checked printable ASCII, and still
     // token-only here for the same reason as template ids.
     stack: receipt?.stack === null || receipt?.stack === undefined ? null : stackMachine(receipt.stack),
+    ...(input.includeAttestedUpstreams === true && receipt !== null && receipt.attestedUpstreams.length > 0
+      ? { attested_upstreams: attestedUpstreamsMachine(receipt.attestedUpstreams) }
+      : {}),
     attestation: {
       ok: input.attestedOk,
       nonce: input.attested.nonce,
@@ -1782,7 +1842,7 @@ function fetchWaits(fetched: { readonly pending: number; readonly unavailable: n
 }
 
 async function checkCommand(given: ParsedArgs): Promise<number> {
-  assertFlags(given, ["receipt", "boot-report", "request", "origin", "lane-origin", "response", "wait", "templates", "protocol", "allow", "release-key", "allow-freshness", "freshness-key", "allow-stack", "allow-stack-freshness", "provider-key", "accept-os-unpinned", "ca", "now", "pccs", "collateral-cache", "verifier-module"]);
+  assertFlags(given, ["receipt", "boot-report", "request", "origin", "lane-origin", "response", "wait", "templates", "sessions", "protocol", "allow", "release-key", "allow-freshness", "freshness-key", "allow-stack", "allow-stack-freshness", "provider-key", "accept-os-unpinned", "ca", "now", "pccs", "collateral-cache", "verifier-module"]);
   if (given.positional.length > 1) throw new UsageError("check takes one receipt id");
   const receiptId = given.positional[0] ?? null;
   const savedPath = given.flags.get("receipt") ?? null;
@@ -1824,6 +1884,7 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
   const receivedBody = readBytes(requestPath, "request body");
   const responseBytes = args.flags.has("response") ? readBytes(args.flags.get("response") as string, "response body") : undefined;
   const templates = args.flags.has("templates") ? loadTemplates(args.flags.get("templates") as string) : [];
+  const attestedSessions = args.flags.has("sessions") ? loadAttestedSessionsFile(args.flags.get("sessions") as string) : undefined;
   const protocol = args.flags.has("protocol") ? parseProtocol(args.flags.get("protocol") as string) : undefined;
   const savedText = savedPath === null ? null : readText(savedPath, "receipt");
   const bootReport = bootReportPath === null ? null : { path: bootReportPath, text: readText(bootReportPath, "boot report") };
@@ -1851,6 +1912,7 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
       receivedBody,
       ...(responseBytes === undefined ? {} : { responseBytes }),
       templates,
+      ...(attestedSessions === undefined ? {} : { attestedSessions }),
       ...(protocol === undefined ? {} : { protocol }),
       release: pinned.list,
       releaseCurrentUntil: pinned.currentUntil,
@@ -2080,9 +2142,14 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
     for (const line of stored.lines) out(line);
   }
   const shown = joinedReceipt(receipt, peers);
+  const showAttestedUpstreams =
+    finalAttestedOk &&
+    (outcome.code === 0 || outcome.code === EXIT_NOT_END_TO_END || outcome.code === EXIT_PARTIAL) &&
+    receipt.attestedUpstreams.length > 0;
   printChecks(idCheck);
   printChecks(shown.checks);
   if (peers !== null) printChecks(peers.checks);
+  if (showAttestedUpstreams) printAttestedUpstreams(receipt.attestedUpstreams);
   if (outcome.valid) {
     printCheckSummary({
       receiptId: receipt.receiptId,
@@ -2100,7 +2167,7 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
     });
   }
   out(`VERDICT: ${verdict}\n`);
-  const machine = checkMachine(receiptMachine({ attested: used, attestedOk: finalAttestedOk, pins, receipt: shown, note, extra: stored?.checks ?? [], failureSource: failedAttestation }), ok, verdict, peers);
+  const machine = checkMachine(receiptMachine({ attested: used, attestedOk: finalAttestedOk, pins, receipt: shown, note, extra: stored?.checks ?? [], failureSource: failedAttestation, includeAttestedUpstreams: showAttestedUpstreams }), ok, verdict, peers);
   const partialJson = outcome.code === EXIT_PARTIAL ? partialMachine(receipt, combinedPartialReason) : {};
   out(`${toJsonString({
     ...machine,
@@ -2187,6 +2254,66 @@ function printCheckSummary(input: {
   if (input.receipt.arrival === RECEIPT_ARRIVAL_GRAY_API) {
     out("  client     not covered: the request arrived through Gray's API, where your TLS connection ended at Cloudflare; send it to the entry itself for a connection that ends in the VM\n");
   }
+}
+
+const MAX_SESSIONS_FILE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Load `--sessions <file>`: either one raw canonical `c8s-session/1` JSON document (stored
+ * verbatim under the SHA-256 of its raw UTF-8 bytes) or a JSON object mapping 64-hex `session_id`
+ * to its canonical JSON string. Never re-serializes object values; fails closed on oversize files,
+ * invalid UTF-8, duplicate/invalid JSON, or non-string map entries.
+ */
+export function loadAttestedSessionsFile(path: string): Map<string, string> {
+  let rawBytes: Uint8Array;
+  try {
+    const info = statSync(path);
+    if (info.isFile() && info.size > MAX_SESSIONS_FILE_BYTES) {
+      throw new UsageError(`--sessions ${path} is larger than ${MAX_SESSIONS_FILE_BYTES} bytes`);
+    }
+    rawBytes = new Uint8Array(readFileSync(path));
+  } catch (error) {
+    if (error instanceof UsageError) throw error;
+    throw new UsageError(`cannot read attested sessions ${path}: ${messageOf(error)}`);
+  }
+  if (rawBytes.byteLength > MAX_SESSIONS_FILE_BYTES) {
+    throw new UsageError(`--sessions ${path} is larger than ${MAX_SESSIONS_FILE_BYTES} bytes`);
+  }
+  let rawText: string;
+  try {
+    rawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBytes);
+  } catch {
+    throw new UsageError(`--sessions ${path} is not valid UTF-8`);
+  }
+  let parsed: Json;
+  try {
+    parsed = parseStrict(rawText);
+  } catch (error) {
+    throw new UsageError(`--sessions ${path} is not valid JSON: ${messageOf(error)}`);
+  }
+  if (!isObject(parsed)) {
+    throw new UsageError(
+      `--sessions ${path} must be a single ${ATTESTED_SESSION_VERSION} JSON document or a JSON object mapping 64-hex session_id to canonical JSON string`,
+    );
+  }
+  const sessions = new Map<string, string>();
+  if (get(parsed, "version") === ATTESTED_SESSION_VERSION) {
+    sessions.set(sha256BareHex(utf8Bytes(rawText)), rawText);
+    return sessions;
+  }
+  for (const key of Object.keys(parsed)) {
+    if (!SESSION_ID_PATTERN.test(key)) {
+      throw new UsageError(`--sessions ${path}: key ${JSON.stringify(key)} is not a 64-hex session_id`);
+    }
+    const value = get(parsed, key);
+    if (typeof value !== "string") {
+      throw new UsageError(
+        `--sessions ${path}: entry for ${key} must be a canonical JSON string (object values are never re-serialized)`,
+      );
+    }
+    sessions.set(key, value);
+  }
+  return sessions;
 }
 
 function loadTemplates(path: string): TemplateText[] {

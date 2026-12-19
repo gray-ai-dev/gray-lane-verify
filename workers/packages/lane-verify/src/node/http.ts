@@ -27,8 +27,10 @@ export interface FetchedText {
 
 /**
  * How the verifier asks an origin over TLS: `GET <url>` for an attestation report (with the leaf
- * certificate's SPKI) and `GET <url>` with the customer's key (optionally pinned to the attested
- * leaf SPKI before any `Authorization` header is transmitted); `getPublic` reads a published file
+ * certificate's SPKI), `GET <url>` with the customer's key (optionally pinned to the attested
+ * leaf SPKI before any `Authorization` header is transmitted), and `getOriginPublic` for
+ * unauthenticated origin endpoints (such as `/v1/aci/sessions/<id>`, with `--ca` and optional
+ * leaf SPKI pinning, never sending an `Authorization` header); `getPublic` reads a published file
  * (a release list) with Node's own trust store, never `--ca`; `sleep` waits out a `Retry-After`.
  * Node's `https` and timers by default; tests pass a stub recording each URL (D60).
  */
@@ -44,6 +46,13 @@ export interface CliNet {
     beforeAuthorize?: () => Error | undefined,
   ): Promise<FetchedText>;
   getPublic?(url: URL, maxBytes: number, signal?: AbortSignal): Promise<FetchedText>;
+  getOriginPublic?(
+    url: URL,
+    ca: string | undefined,
+    maxBytes: number,
+    signal?: AbortSignal,
+    expectedSpkiSha256?: string,
+  ): Promise<FetchedText>;
   sleep?(ms: number, signal?: AbortSignal): Promise<void>;
 }
 
@@ -329,5 +338,7 @@ export const NODE_NET: CliNet = {
   getWithKey: (url, apiKey, ca, maxBytes, signal, expectedSpkiSha256, beforeAuthorize) =>
     httpsWithKey(url, apiKey, ca, maxBytes, signal, expectedSpkiSha256, undefined, beforeAuthorize),
   getPublic: (url, maxBytes, signal) => httpsGet(url, undefined, undefined, maxBytes, signal),
+  getOriginPublic: (url, ca, maxBytes, signal, expectedSpkiSha256) =>
+    httpsGet(url, undefined, ca, maxBytes, signal, expectedSpkiSha256),
   sleep: (ms, signal) => abortableSleep(ms, signal),
 };

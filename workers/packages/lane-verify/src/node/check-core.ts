@@ -23,6 +23,7 @@ import {
   type QuoteVerifier,
   type VerifyCheck,
 } from "../attestation.ts";
+import { SESSION_ID_PATTERN, SESSION_OBJECT_MAX_BYTES } from "../c8s/session.ts";
 import { LANE_ORIGIN_HEADER, readLaneOrigin } from "../lane-origin.ts";
 import type { PeerReleaseList } from "../peer.ts";
 import {
@@ -40,10 +41,13 @@ import {
 } from "../peer-receipt.ts";
 import {
   mergePartialReason,
+  receiptVerdictOf,
   verifyResponseReceiptText,
+  type FetchAttestedSessionResult,
   type PartialReason,
   type ReceiptCheck,
   type ReceiptProtocol,
+  type ResponseReceiptVerification,
   type TemplateText,
 } from "../receipt.ts";
 import {
@@ -205,6 +209,29 @@ export function errorCodeText(text: string): string | null {
 export function retryAfterSeconds(value: string | undefined): number {
   if (value === undefined || !/^[0-9]{1,6}$/.test(value.trim())) return 1;
   return Math.min(Math.max(Number(value.trim()), 1), MAX_RETRY_AFTER_S);
+}
+
+/** A `Retry-After` for public session fetches: delta seconds or RFC 9110 HTTP-date, clamped to `[1, MAX_RETRY_AFTER_S]`. */
+function sessionRetryAfterSeconds(value: string | undefined, nowMs: number): number {
+  if (value === undefined) return 1;
+  const trimmed = value.trim();
+  if (trimmed === "") return 1;
+  if (/^[0-9]+$/.test(trimmed)) {
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) return MAX_RETRY_AFTER_S;
+    return Math.min(Math.max(Math.trunc(parsed), 1), MAX_RETRY_AFTER_S);
+  }
+  if (!/[A-Za-z]/.test(trimmed)) return 1;
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isFinite(dateMs)) return 1;
+  const deltaS = Math.ceil((dateMs - nowMs) / 1000);
+  return Math.min(Math.max(deltaS, 1), MAX_RETRY_AFTER_S);
+}
+
+function abortedError(): Error {
+  const err = new Error("the verification request was aborted");
+  err.name = "AbortError";
+  return err;
 }
 
 /** A `/peers/<n>` answer asked again within --wait: 502 peer_receipt_unavailable, or 503 receipt_lookup_unavailable. */
@@ -577,6 +604,12 @@ export function createGuardedKeyedTransport(
       );
     },
     ...(transport.getPublic === undefined ? {} : { getPublic: (url, maxBytes, sig) => transport.getPublic!(url, maxBytes, sig) }),
+    ...(transport.getOriginPublic === undefined
+      ? {}
+      : {
+          getOriginPublic: (url, ca, maxBytes, sig, expectedSpki) =>
+            transport.getOriginPublic!(url, ca, maxBytes, sig, expectedSpki),
+        }),
     ...(transport.sleep === undefined ? {} : { sleep: (ms, sig) => transport.sleep!(ms, sig) }),
   };
 
@@ -591,6 +624,78 @@ export function createGuardedKeyedTransport(
 
 export function isKeyedDispatchExpiredError(error: unknown): error is KeyedDispatchExpiredError {
   return error instanceof KeyedDispatchExpiredError || (error instanceof Error && error.name === "KeyedDispatchExpiredError");
+}
+
+export interface FetchAttestedSessionInput {
+  readonly origin: URL;
+  readonly sessionId: string;
+  readonly ca: string | undefined;
+  readonly waitS: number;
+  readonly signal?: AbortSignal;
+  readonly expectedSpkiSha256?: string;
+  readonly nowMs?: () => number;
+  readonly onWait?: (seconds: number) => void;
+}
+
+/**
+ * `GET <origin>/v1/aci/sessions/<sessionId>` without any `Authorization` header (via
+ * `transport.getOriginPublic ?? NODE_NET.getOriginPublic`, never `getWithKey`), enforcing the
+ * 16 KiB session byte cap, optional TLS SPKI pinning, and `429`/`503` `Retry-After` retries
+ * strictly bounded by `waitS`.
+ */
+export async function fetchAttestedSessionWithWait(
+  transport: CliNet,
+  input: FetchAttestedSessionInput,
+): Promise<FetchAttestedSessionResult> {
+  if (!SESSION_ID_PATTERN.test(input.sessionId)) {
+    return { ok: false, reason: "invalid_session_id", retryable: false };
+  }
+  if (input.origin.protocol !== "https:") {
+    return { ok: false, reason: "invalid_origin", retryable: false };
+  }
+  const url = new URL(`/v1/aci/sessions/${input.sessionId}`, input.origin.origin);
+  const getOriginPublic = transport.getOriginPublic ?? (NODE_NET.getOriginPublic as NonNullable<CliNet["getOriginPublic"]>);
+  const sleep = transport.sleep ?? (NODE_NET.sleep as NonNullable<CliNet["sleep"]>);
+  const nowMs = input.nowMs ?? Date.now;
+  const budgetS = Number.isFinite(input.waitS) ? Math.max(0, input.waitS) : 0;
+  let waitedS = 0;
+
+  for (;;) {
+    if (input.signal?.aborted) throw abortedError();
+    let fetched: FetchedText;
+    try {
+      fetched = await getOriginPublic(url, input.ca, SESSION_OBJECT_MAX_BYTES, input.signal, input.expectedSpkiSha256);
+    } catch (error) {
+      if (input.signal?.aborted) throw error;
+      if (isTlsSpkiMismatchError(error)) {
+        return { ok: false, reason: "tls_spki_mismatch", retryable: false };
+      }
+      if (error instanceof Error && error.message.includes("larger than")) {
+        return { ok: false, reason: "document_too_large", retryable: false };
+      }
+      return { ok: false, reason: `network_error: ${messageOf(error)}`, retryable: true };
+    }
+
+    if (fetched.status === 200) {
+      return { ok: true, text: fetched.text };
+    }
+    if (fetched.status === 404) {
+      return { ok: false, reason: "http_404", retryable: false };
+    }
+    if (fetched.status === 429 || fetched.status === 503) {
+      const leftS = budgetS - waitedS;
+      if (leftS > 0) {
+        const retryS = Math.min(sessionRetryAfterSeconds(fetched.headers?.["retry-after"], nowMs()), leftS);
+        await sleep(retryS * 1000, input.signal);
+        waitedS += retryS;
+        input.onWait?.(retryS);
+        continue;
+      }
+      return { ok: false, reason: `http_${String(fetched.status)}`, retryable: true };
+    }
+    const retryable = fetched.status >= 500 || fetched.status === 408;
+    return { ok: false, reason: `http_${String(fetched.status)}`, retryable };
+  }
 }
 
 /**
@@ -988,6 +1093,12 @@ export interface RunCheckCoreInput {
   readonly quoteVerifierFor: (collateral: StoredCollateral | null, checkedAt: bigint | null) => Promise<QuoteVerifier>;
   readonly loadPeerList?: () => Promise<PeerReleaseList | null>;
   readonly onReceiptTransportError?: (asked: URL, pathname: string, error: unknown) => Error;
+  readonly attestedSessions?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
+  readonly fetchAttestedSession?: (
+    sessionId: string,
+    origin: URL,
+    expectedSpkiSha256?: string,
+  ) => Promise<FetchAttestedSessionResult>;
 }
 
 export type RunCheckCoreResult =
@@ -1056,6 +1167,50 @@ export type RunCheckCoreResult =
  * 4. `receipt_id` binding BEFORE stored-boot follow-ups (and before peer fetches when requested).
  * 5. Precedence: FAIL > UNVERIFIED > UNSUPPORTED > PARTIAL > EXPIRED > NOT END TO END > PASS.
  */
+/**
+ * When entry DCAP attestation could not complete solely because Intel collateral was unreachable,
+ * session fetching is intentionally withheld (zero network calls to `/v1/aci/sessions/{id}`).
+ * Reconcile only `session_missing:` failures on `attested_upstream` checks into `skip` so a
+ * genuine receipt resolves to `UNVERIFIED` while forged signatures, tampered bodies, malformed
+ * `upstream.verified` events, or tampered offline `--sessions` documents still resolve to `FAIL`
+ * (preserving FAIL-over-UNVERIFIED without issuing any session fetch).
+ */
+export function reconcileUnverifiedAttestedSessionChecks(
+  receipt: ResponseReceiptVerification,
+  attestationCollateralUnreachable: boolean,
+): ResponseReceiptVerification {
+  if (!attestationCollateralUnreachable) return receipt;
+  let changed = false;
+  const checks: ReceiptCheck[] = receipt.checks.map((check) => {
+    if (
+      (check.id === "attested_upstream" || check.id.startsWith("attested_upstream:")) &&
+      check.status === "fail" &&
+      check.detail.startsWith("session_missing:")
+    ) {
+      changed = true;
+      return {
+        id: check.id,
+        status: "skip",
+        detail: "not checked: entry attestation did not verify (collateral unreachable)",
+      };
+    }
+    return check;
+  });
+  if (!changed) {
+    return receipt.attestedUpstreams.length === 0
+      ? receipt
+      : { ...receipt, ok: false, attestedUpstreams: [] };
+  }
+  const verdict = receiptVerdictOf(checks);
+  return {
+    ...receipt,
+    ok: false,
+    verdict,
+    checks,
+    attestedUpstreams: [],
+  };
+}
+
 export async function runCheckCore(
   transport: CliNet,
   input: RunCheckCoreInput,
@@ -1301,16 +1456,41 @@ export async function runCheckCore(
 
   const relayImage = await expectedRelayImageFor(used);
   const requireStackTransparency = releaseRequiresStackTransparency(releaseEntryForCompose(input.release, used.verification.composeHash));
-  const receipt = await verifyResponseReceiptText(receiptText, {
+  const sessionExpectedSpki = attested?.verification.tlsSpkiSha256 ?? undefined;
+  let sessionWaitedS = 0;
+  const fetchAttestedSession =
+    input.bootReport !== null || earlyReceiptIdMismatch || !finalAttestedOk
+      ? undefined
+      : input.fetchAttestedSession !== undefined
+        ? (sessionId: string) => input.fetchAttestedSession!(sessionId, attestAt, sessionExpectedSpki)
+        : (sessionId: string) =>
+            fetchAttestedSessionWithWait(guardedTransport, {
+              origin: attestAt,
+              sessionId,
+              ca: input.ca,
+              waitS: Math.max(input.waitS - (fetched?.waitedS ?? 0) - (stored?.waitedS ?? 0) - sessionWaitedS, 0),
+              ...(input.signal === undefined ? {} : { signal: input.signal }),
+              ...(sessionExpectedSpki === undefined ? {} : { expectedSpkiSha256: sessionExpectedSpki }),
+              nowMs: () => Number(currentNowSecs()) * 1000,
+              onWait: (seconds) => {
+                sessionWaitedS += seconds;
+              },
+            });
+  const rawReceipt = await verifyResponseReceiptText(receiptText, {
     receivedBody: input.receivedBody,
     templates: input.templates,
     keyset,
     expectedKeysetDigest: keyset.digest,
+    attestedUpstreams: input.release.attestedUpstreams,
+    ...(input.attestedSessions === undefined ? {} : { attestedSessions: input.attestedSessions }),
+    ...(fetchAttestedSession === undefined ? {} : { fetchAttestedSession }),
     ...(relayImage === undefined ? {} : { expectedRelayImage: relayImage }),
     ...(requireStackTransparency ? { requireStackTransparency: true } : {}),
     ...(input.responseBytes === undefined ? {} : { responseBytes: input.responseBytes }),
     ...(input.protocol === undefined ? {} : { protocol: input.protocol }),
   });
+  if (input.signal?.aborted) throw abortedError();
+  const receipt = reconcileUnverifiedAttestedSessionChecks(rawReceipt, attestationCollateralUnreachable);
 
   const idCheck: VerifyCheck | null = input.receiptId === null
     ? null
@@ -1431,7 +1611,7 @@ export async function runCheckCore(
             const checkedPeers = await fetchAndVerifyPeers(guardedTransport, {
               apiKey: input.apiKey,
               list: peerList,
-              waitS: Math.max(input.waitS - (fetched?.waitedS ?? 0) - (stored?.waitedS ?? 0), 0),
+              waitS: Math.max(input.waitS - (fetched?.waitedS ?? 0) - (stored?.waitedS ?? 0) - sessionWaitedS, 0),
               ...(input.expectedRelayPublicKey === undefined ? {} : { expectedRelayPublicKey: input.expectedRelayPublicKey }),
               origin: attestAt,
               receiptText,

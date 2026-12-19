@@ -196,7 +196,14 @@ import {
   verifyForwarded,
   verifyForwardedWithChanges,
 } from "@gray/lane/receipt";
+import {
+  ATTESTED_SESSIONS_PER_RECEIPT_MAX,
+  SESSION_ID_PATTERN,
+  verifyAttestedUpstreamSession,
+  type VerifiedAttestedUpstream,
+} from "./c8s/session.ts";
 import { applyRelayChanges } from "./relay-patch.ts";
+import type { AttestedUpstreamAnchor } from "./release-list.ts";
 import { isWholeJsonBody, readStreamEnd } from "./response-end.ts";
 import { PACKAGE_VERSION } from "./version.ts";
 
@@ -221,6 +228,12 @@ export interface ReceiptCheck {
   readonly status: ReceiptCheckStatus;
   readonly detail: string;
 }
+
+export type FetchAttestedSessionResult =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly reason: string; readonly retryable?: boolean };
+
+export type AttestedSessionFetcher = (sessionId: string) => Promise<FetchAttestedSessionResult>;
 
 export interface VerifyResponseReceiptOptions {
   /** The exact request body the customer sent. */
@@ -280,6 +293,12 @@ export interface VerifyResponseReceiptOptions {
    * turn an answer it cannot tie into UNSUPPORTED by naming a policy no release published. Absent: none published.
    */
   readonly publishedReceiptEvents?: readonly string[];
+  /** Signed attested-upstream trust anchors from the release list, used to verify `upstream.verified` sessions. */
+  readonly attestedUpstreams?: readonly AttestedUpstreamAnchor[];
+  /** Pre-supplied canonical `c8s-session/1` JSON documents keyed by 64-hex `session_id`. */
+  readonly attestedSessions?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
+  /** Optional lazy fetcher for canonical `c8s-session/1` JSON documents absent from `attestedSessions`. */
+  readonly fetchAttestedSession?: AttestedSessionFetcher;
 }
 
 /** What a `request.continuation_expanded` event records for a zero-retention continuation turn. */
@@ -383,6 +402,8 @@ export interface ResponseReceiptVerification {
   readonly partialResponse: PartialResponse | null;
   /** Non-null iff `verdict === "partial"`: distinguishes short client reads from missing/truncated stack checks. */
   readonly partialReason: PartialReason | null;
+  /** Verified attested-upstream sessions cited by `upstream.verified` (`result: "verified"`), or `[]` when absent or on failure. */
+  readonly attestedUpstreams: readonly VerifiedAttestedUpstream[];
 }
 
 /** What a translated receipt's `request.translated` says, as the receipt records it (the checks say whether it replays). */
@@ -547,6 +568,7 @@ export async function verifyResponseReceiptText(text: string, options: VerifyRes
     continuationExpanded: null,
     partialResponse: null,
     partialReason: null,
+    attestedUpstreams: [],
   });
   if (typeof text !== "string") return parseFail("not JSON text: the served value is not a string");
   let value: Json;
@@ -586,15 +608,18 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     continuationExpanded: null as ReceiptContinuationExpanded | null,
     partialResponse: null as PartialResponse | null,
     partialReason: null as PartialReason | null,
+    attestedUpstreams: [] as VerifiedAttestedUpstream[],
   };
   const result = (): ResponseReceiptVerification => {
     const verdict = receiptVerdictOf(checks);
+    const ok = checks.every((check) => check.status !== "fail" && check.status !== "partial" && check.status !== "unsupported");
     return {
-      ok: checks.every((check) => check.status !== "fail" && check.status !== "partial" && check.status !== "unsupported"),
+      ok,
       verdict,
       checks,
       ...state,
       partialReason: verdict === "partial" ? state.partialReason : null,
+      attestedUpstreams: verdict !== "fail" && verdict !== "unsupported" ? state.attestedUpstreams : [],
     };
   };
 
@@ -711,6 +736,13 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
   // or a document that did not canonicalize could otherwise make a plausible-looking append list
   // pass a check it should fail (F-01).
   if (!verification.ok) return result();
+
+  state.attestedUpstreams = await verifyAttestedUpstreamsInReceipt({
+    events: document.event_log,
+    servedAt: document.served_at,
+    options,
+    checks,
+  });
 
   if (state.protocol === null) {
     checks.push(fail("protocol", `the receipt endpoint ${JSON.stringify(document.endpoint)} is not a lane protocol`));
@@ -2403,4 +2435,213 @@ function cleanToken(text: string): string {
 
 function unsupportedCheck(id: string, what: string): ReceiptCheck {
   return { id, status: "unsupported", detail: `this receipt uses ${what} that gray-lane-verify ${PACKAGE_VERSION} does not know; update gray-lane-verify` };
+}
+
+type SuppliedSessionLookup =
+  | { readonly state: "found"; readonly text: string }
+  | { readonly state: "invalid"; readonly detail: string }
+  | { readonly state: "absent" };
+
+function lookupSuppliedAttestedSession(
+  sessions: ReadonlyMap<string, string> | Readonly<Record<string, string>> | undefined,
+  sessionId: string,
+): SuppliedSessionLookup {
+  if (sessions === undefined) return { state: "absent" };
+  if (
+    sessions instanceof Map ||
+    (typeof sessions === "object" &&
+      sessions !== null &&
+      typeof (sessions as ReadonlyMap<string, unknown>).get === "function" &&
+      typeof (sessions as ReadonlyMap<string, unknown>).has === "function")
+  ) {
+    const map = sessions as ReadonlyMap<string, unknown>;
+    if (!map.has(sessionId)) return { state: "absent" };
+    const value = map.get(sessionId);
+    if (typeof value !== "string") {
+      return {
+        state: "invalid",
+        detail: `invalid_utf8: supplied attestedSessions entry for ${sessionId} is not a string`,
+      };
+    }
+    return { state: "found", text: value };
+  }
+  if (typeof sessions !== "object" || sessions === null || Array.isArray(sessions)) {
+    return {
+      state: "invalid",
+      detail: "invalid_utf8: supplied attestedSessions is not a map or plain object",
+    };
+  }
+  if (!Object.hasOwn(sessions, sessionId)) return { state: "absent" };
+  const value = (sessions as Readonly<Record<string, unknown>>)[sessionId];
+  if (typeof value !== "string") {
+    return {
+      state: "invalid",
+      detail: `invalid_utf8: supplied attestedSessions entry for ${sessionId} is not a string`,
+    };
+  }
+  return { state: "found", text: value };
+}
+
+type ResolvedSessionText =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly detail: string };
+
+/**
+ * Verifies every `upstream.verified` event carrying `result: "verified"` (both `required: true`
+ * and `required: false`) against its content-addressed `c8s-session/1` document, the receipt's
+ * signed `served_at`, and `options.attestedUpstreams`. Invoked only after the outer receipt's
+ * cryptographic checks pass, before protocol-specific branches.
+ */
+async function verifyAttestedUpstreamsInReceipt(input: {
+  readonly events: readonly Json[];
+  readonly servedAt: bigint;
+  readonly options: VerifyResponseReceiptOptions;
+  readonly checks: ReceiptCheck[];
+}): Promise<VerifiedAttestedUpstream[]> {
+  const { events, servedAt, options, checks } = input;
+  const verifiedEvents = findEvents(events, EVENT_UPSTREAM_VERIFIED).filter(
+    (ev) => get(ev, "result") === "verified",
+  );
+  if (verifiedEvents.length === 0) return [];
+
+  const checkIdFor = (index: number): string =>
+    verifiedEvents.length === 1 ? "attested_upstream" : `attested_upstream:${index + 1}`;
+
+  type ParsedEventEntry =
+    | {
+        readonly ok: true;
+        readonly checkId: string;
+        readonly sessionId: string;
+        readonly modelId: string;
+        readonly required: boolean;
+      }
+    | { readonly ok: false; readonly checkId: string; readonly detail: string };
+
+  const parsedEntries: ParsedEventEntry[] = [];
+  const uniqueSessionIds = new Set<string>();
+  for (let index = 0; index < verifiedEvents.length; index += 1) {
+    const ev = verifiedEvents[index]!;
+    const checkId = checkIdFor(index);
+    const sessionId = get(ev, "session_id");
+    const modelId = get(ev, "model_id");
+    const required = get(ev, "required");
+    if (typeof sessionId !== "string" || !SESSION_ID_PATTERN.test(sessionId)) {
+      parsedEntries.push({
+        ok: false,
+        checkId,
+        detail: "invalid_session_id: upstream.verified event has missing or malformed 64-hex session_id",
+      });
+      continue;
+    }
+    if (typeof modelId !== "string" || modelId.length === 0) {
+      parsedEntries.push({
+        ok: false,
+        checkId,
+        detail: "invalid_event: upstream.verified event has missing or empty model_id",
+      });
+      continue;
+    }
+    if (typeof required !== "boolean") {
+      parsedEntries.push({
+        ok: false,
+        checkId,
+        detail: "invalid_event: upstream.verified event has non-boolean required flag",
+      });
+      continue;
+    }
+    uniqueSessionIds.add(sessionId);
+    parsedEntries.push({ ok: true, checkId, sessionId, modelId, required });
+  }
+
+  if (uniqueSessionIds.size > ATTESTED_SESSIONS_PER_RECEIPT_MAX) {
+    checks.push(
+      fail(
+        "attested_upstream",
+        `too_many_attested_sessions: receipt references more than ${ATTESTED_SESSIONS_PER_RECEIPT_MAX} attested upstream sessions (${uniqueSessionIds.size} unique)`,
+      ),
+    );
+    return [];
+  }
+
+  const resolvedBySessionId = new Map<string, ResolvedSessionText>();
+  const resolveSessionText = async (sessionId: string): Promise<ResolvedSessionText> => {
+    const cached = resolvedBySessionId.get(sessionId);
+    if (cached !== undefined) return cached;
+
+    const supplied = lookupSuppliedAttestedSession(options.attestedSessions, sessionId);
+    let resolved: ResolvedSessionText;
+    if (supplied.state === "found") {
+      resolved = { ok: true, text: supplied.text };
+    } else if (supplied.state === "invalid") {
+      resolved = { ok: false, detail: supplied.detail };
+    } else if (options.fetchAttestedSession !== undefined) {
+      try {
+        const fetched = await options.fetchAttestedSession(sessionId);
+        if (!fetched.ok) {
+          resolved = {
+            ok: false,
+            detail: `session_fetch_failed: failed to fetch attested upstream session ${sessionId} (${cleanToken(fetched.reason)})`,
+          };
+        } else if (typeof fetched.text !== "string") {
+          resolved = {
+            ok: false,
+            detail: `invalid_utf8: fetched attested upstream session ${sessionId} is not a string`,
+          };
+        } else {
+          resolved = { ok: true, text: fetched.text };
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        resolved = {
+          ok: false,
+          detail: `session_fetch_failed: failed to fetch attested upstream session ${sessionId} (${cleanToken(message)})`,
+        };
+      }
+    } else {
+      resolved = {
+        ok: false,
+        detail: `session_missing: attested upstream session document missing for ${sessionId}`,
+      };
+    }
+    resolvedBySessionId.set(sessionId, resolved);
+    return resolved;
+  };
+
+  const attestedUpstreams = options.attestedUpstreams ?? [];
+  const verifiedList: VerifiedAttestedUpstream[] = [];
+  let allOk = true;
+
+  for (const entry of parsedEntries) {
+    if (!entry.ok) {
+      allOk = false;
+      checks.push(fail(entry.checkId, entry.detail));
+      continue;
+    }
+    const resolved = await resolveSessionText(entry.sessionId);
+    if (!resolved.ok) {
+      allOk = false;
+      checks.push(fail(entry.checkId, resolved.detail));
+      continue;
+    }
+    const verified = await verifyAttestedUpstreamSession({
+      event: { sessionId: entry.sessionId, modelId: entry.modelId, required: entry.required },
+      servedAt,
+      canonicalText: resolved.text,
+      attestedUpstreams,
+    });
+    if (!verified.ok) {
+      allOk = false;
+      checks.push(fail(entry.checkId, `${verified.code}: ${verified.detail}`));
+      continue;
+    }
+    verifiedList.push(verified.verified);
+    checks.push(
+      pass(
+        entry.checkId,
+        `cluster=${verified.verified.providerCluster} anchor=${verified.verified.anchorId} model=${verified.verified.modelId} seq=${verified.verified.logSeq} session=${verified.verified.sessionId.slice(0, 12)}...`,
+      ),
+    );
+  }
+
+  return allOk ? verifiedList : [];
 }
