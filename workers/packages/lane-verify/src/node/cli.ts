@@ -1593,6 +1593,15 @@ function receiptMachine(input: {
     relay_image: receipt?.relayImage ?? null,
     // docs/design/one-address.md: only on a receipt that names it, so every other machine line is as it was.
     ...(receipt?.arrival === null || receipt?.arrival === undefined ? {} : { arrival: safeToken(receipt.arrival) }),
+    // Signed price-guard disclosure (OD-270 Option C): only on a receipt that names it, so every other machine line is as it was.
+    ...(receipt?.priceGuard === null || receipt?.priceGuard === undefined
+      ? {}
+      : {
+          price_guard: {
+            reason: receipt.priceGuard.reason,
+            multiple_bps: receipt.priceGuard.multiple_bps,
+          },
+        }),
     // A translated request (`request.translated`): only on a receipt that names one, as `arrival`. The APIs are a closed
     // vocabulary and the dropped names lower-case identifiers (the event's schema).
     ...(receipt?.translation === null || receipt?.translation === undefined

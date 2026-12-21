@@ -82,7 +82,9 @@
  * reasoning on verified non-mandatory GPT-5.4+/5.5/5.6/6.x models), `gray-lane-translation-v7` (signed for Responses
  * freeform `custom` tools, Anthropic adaptive thinking on Claude 4.7+/5.x/Fable/Mythos models, legacy Anthropic
  * placeholder `max_tokens` preservation, Chat leading-system / consecutive-user merging, and mid-turn system folding),
- * or `gray-lane-translation-v1` (signed by earlier entries), each replayed with its own frozen rules. A receipt is
+ * `gray-lane-translation-v8` (signed for Anthropic Messages `thinking.display`, tool `defer_loading` /
+ * `eager_input_streaming`, `messages[].role === "system"`, `tool_use.caller`, and `tool_result` `tool_reference`
+ * blocks), or `gray-lane-translation-v1` (signed by earlier entries), each replayed with its own frozen rules. A receipt is
  * replayed under the translation it names and no other.
  * The forwarded hash must be that replay's, the event's `from` the
  * API the receipt's endpoint names, its `dropped` the replay's names plus at most the client headers the receipt cannot
@@ -152,6 +154,7 @@ import {
   utf8Bytes,
   verifyReceipt,
   type ReceiptDocument,
+  type ReceiptPriceGuard,
   type RelayAppend,
   type RelayAppendedText,
   type RelayStackChanges,
@@ -404,6 +407,8 @@ export interface ResponseReceiptVerification {
   readonly partialReason: PartialReason | null;
   /** Verified attested-upstream sessions cited by `upstream.verified` (`result: "verified"`), or `[]` when absent or on failure. */
   readonly attestedUpstreams: readonly VerifiedAttestedUpstream[];
+  /** Signed top-level `price_guard` disclosure (`reason`, `multiple_bps`), or null when absent or on verification failure. */
+  readonly priceGuard: ReceiptPriceGuard | null;
 }
 
 /** What a translated receipt's `request.translated` says, as the receipt records it (the checks say whether it replays). */
@@ -569,6 +574,7 @@ export async function verifyResponseReceiptText(text: string, options: VerifyRes
     partialResponse: null,
     partialReason: null,
     attestedUpstreams: [],
+    priceGuard: null,
   });
   if (typeof text !== "string") return parseFail("not JSON text: the served value is not a string");
   let value: Json;
@@ -609,6 +615,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     partialResponse: null as PartialResponse | null,
     partialReason: null as PartialReason | null,
     attestedUpstreams: [] as VerifiedAttestedUpstream[],
+    priceGuard: null as ReceiptPriceGuard | null,
   };
   const result = (): ResponseReceiptVerification => {
     const verdict = receiptVerdictOf(checks);
@@ -620,6 +627,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
       ...state,
       partialReason: verdict === "partial" ? state.partialReason : null,
       attestedUpstreams: verdict !== "fail" && verdict !== "unsupported" ? state.attestedUpstreams : [],
+      priceGuard: verdict !== "fail" && verdict !== "unsupported" ? state.priceGuard : null,
     };
   };
 
@@ -697,6 +705,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
   state.responseBodyHash = bodyHashOf(document, EVENT_RESPONSE_RETURNED);
   state.relayImage = document.relay_image;
   state.arrival = document.arrival ?? null;
+  state.priceGuard = document.price_guard ?? null;
   const implied = protocolForEndpoint(document.endpoint);
   state.protocol = options.protocol ?? implied;
 
@@ -736,6 +745,15 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
   // or a document that did not canonicalize could otherwise make a plausible-looking append list
   // pass a check it should fail (F-01).
   if (!verification.ok) return result();
+
+  if (document.price_guard !== undefined) {
+    checks.push(
+      pass(
+        "price_guard",
+        `${document.price_guard.reason} (${(Number(document.price_guard.multiple_bps) / 10_000).toFixed(2)}x)`,
+      ),
+    );
+  }
 
   state.attestedUpstreams = await verifyAttestedUpstreamsInReceipt({
     events: document.event_log,
