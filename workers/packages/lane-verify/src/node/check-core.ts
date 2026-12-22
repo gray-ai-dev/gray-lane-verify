@@ -137,6 +137,8 @@ export interface AttestedKeyset {
   readonly nonce: string;
   /** The parsed attestation report; used only to fail closed on local relay-image mismatches when collateral is unreachable. */
   readonly report: Json;
+  /** The attestation answer's `x-gray-lane-origin` as sent (unread): the replica that answered, when it named one. */
+  readonly laneOriginHeader?: string;
 }
 
 export interface VerifyReportOptions {
@@ -357,7 +359,7 @@ export async function attestOriginLive(
     nowSecs,
     quoteVerifier,
   });
-  return { verification, sealed, nonce, report };
+  return { verification, sealed, nonce, report, ...(fetched.laneOrigin === undefined ? {} : { laneOriginHeader: fetched.laneOrigin }) };
 }
 
 /** The receipt as printed: with the peer checks, its `served_attempt` passes on the attempt they tie (`withPeerTie`). */
@@ -1122,6 +1124,8 @@ export type RunCheckCoreResult =
     readonly initialAttestAt: URL;
     readonly attestAt: URL;
     readonly laneOrigin: URL | null;
+    /** `laneOrigin` was named by the attestation answer, and every keyed request went to it (`replicaNamedBy`). */
+    readonly laneOriginPinned: boolean;
     readonly fetched: Extract<ReceiptFetch, { ok: true }> | null;
     readonly apiKeySent: boolean;
   }
@@ -1131,6 +1135,7 @@ export type RunCheckCoreResult =
     readonly attestedOk: boolean;
     readonly attestAt: URL;
     readonly laneOrigin: URL | null;
+    readonly laneOriginPinned: boolean;
     readonly fetched: Extract<ReceiptFetch, { ok: true }> | null;
     readonly stored: Extract<StoredBoot, { ok: false }>;
     readonly apiKeySent: boolean;
@@ -1142,6 +1147,7 @@ export type RunCheckCoreResult =
     readonly stored: StoredBoot | null;
     readonly fetched: Extract<ReceiptFetch, { ok: true }> | null;
     readonly laneOrigin: URL | null;
+    readonly laneOriginPinned: boolean;
     readonly attestAt: URL;
     readonly receipt: Awaited<ReturnType<typeof verifyResponseReceiptText>>;
     readonly idCheck: VerifyCheck | null;
@@ -1211,6 +1217,20 @@ export function reconcileUnverifiedAttestedSessionChecks(
   };
 }
 
+/**
+ * The replica of `origin` an attestation answer named in `x-gray-lane-origin` (`lane-origin.ts`), or null. A shared
+ * name may spread connections over several entry replicas, each with its own per-boot TLS key, so a later connection
+ * to it can meet another key than the one attested: the TLS SPKI pin of a keyed request then refuses it. Every later
+ * request goes instead to the replica's own name, attested there before any key is sent. The pin stays strict: a
+ * request meets the key of the replica it was attested at, or is refused. An unreadable name is not followed, and the
+ * requests stay at `origin`.
+ */
+export function replicaNamedBy(attested: AttestedKeyset, origin: URL): URL | null {
+  if (attested.laneOriginHeader === undefined) return null;
+  const read = readLaneOrigin(attested.laneOriginHeader, origin);
+  return read.ok ? read.origin : null;
+}
+
 export async function runCheckCore(
   transport: CliNet,
   input: RunCheckCoreInput,
@@ -1231,6 +1251,19 @@ export async function runCheckCore(
     attested = initial.attested;
     fromCache = initial.fromCache;
   }
+  // Where every later request goes: the origin attested first, or the replica its answer named (`replicaNamedBy`).
+  let attestedAt = initialAttestAt;
+  let pinnedReplica: URL | null = null;
+  if (input.laneOriginGiven === null && attested !== null && attestedOkFrom(attested, input.pins) && attested.sealed !== null) {
+    const replica = replicaNamedBy(attested, input.origin);
+    if (replica !== null && replica.origin !== initialAttestAt.origin) {
+      const pinned = await input.attestOrigin(replica, false);
+      attested = pinned.attested;
+      fromCache = pinned.fromCache;
+      attestedAt = replica;
+      pinnedReplica = replica;
+    }
+  }
   let sealed = attested?.sealed ?? null;
   guarded.setKeyedNotAfter(sealed?.keyset.not_after ?? null);
   let attestedOk = attested !== null && attestedOkFrom(attested, input.pins) && sealed !== null;
@@ -1238,6 +1271,9 @@ export async function runCheckCore(
   let apiKeyWithheld = false;
   let apiKeyWithheldDetail: string | null = null;
 
+  if (pinnedReplica !== null && attested !== null && !attestedOk && !liveCollateralUnreachable) {
+    return { kind: "replica_attestation_failed", attested, initialAttestAt, attestAt: pinnedReplica, laneOrigin: pinnedReplica, laneOriginPinned: true, fetched: null, apiKeySent: guarded.getApiKeySent() };
+  }
   if (attested !== null && !attestedOk && !liveCollateralUnreachable) {
     return { kind: "initial_attestation_failed", attested, collateralUnreachable: false, initialAttestAt, apiKeySent: guarded.getApiKeySent() };
   }
@@ -1246,13 +1282,13 @@ export async function runCheckCore(
   }
 
   let receiptText: string;
-  let laneOrigin = input.laneOriginGiven;
+  let laneOrigin = input.laneOriginGiven ?? pinnedReplica;
   let fetched: Extract<ReceiptFetch, { ok: true }> | null = null;
   if (input.receiptId !== null) {
     // Re-check keyset expiry right before sending the keyed receipt request.
     if (attested !== null && sealed !== null && currentNowSecs() >= sealed.keyset.not_after) {
-      input.onStalePin?.(initialAttestAt);
-      const refreshed = await input.attestOrigin(initialAttestAt, true);
+      input.onStalePin?.(attestedAt);
+      const refreshed = await input.attestOrigin(attestedAt, true);
       attested = refreshed.attested;
       fromCache = false;
       sealed = attested.sealed ?? null;
@@ -1260,13 +1296,13 @@ export async function runCheckCore(
       attestedOk = attestedOkFrom(attested, input.pins) && sealed !== null;
       liveCollateralUnreachable = !attestedOk && attestedCollateralUnreachable(attested, input.pins);
       if (!attestedOk) {
-        return { kind: "initial_attestation_failed", attested, collateralUnreachable: liveCollateralUnreachable, initialAttestAt, apiKeySent: guarded.getApiKeySent() };
+        return { kind: "initial_attestation_failed", attested, collateralUnreachable: liveCollateralUnreachable, initialAttestAt: attestedAt, apiKeySent: guarded.getApiKeySent() };
       }
     }
 
     const doReceiptFetch = () => fetchReceiptWithWait(guardedTransport, {
       origin: input.origin,
-      laneOrigin: input.laneOriginGiven,
+      laneOrigin,
       receiptId: input.receiptId as string,
       apiKey: input.apiKey as string,
       ca: input.ca,
@@ -1283,8 +1319,8 @@ export async function runCheckCore(
       if (isTlsSpkiMismatchError(error) && fromCache) {
         // Cached TLS SPKI pin went stale (e.g. legitimate TLS key rotation). Invalidate and re-attest once
         // BEFORE retrying; Authorization was never transmitted on the mismatched connection.
-        input.onStalePin?.(initialAttestAt);
-        const refreshed = await input.attestOrigin(initialAttestAt, true);
+        input.onStalePin?.(attestedAt);
+        const refreshed = await input.attestOrigin(attestedAt, true);
         attested = refreshed.attested;
         fromCache = false;
         sealed = attested.sealed ?? null;
@@ -1292,7 +1328,7 @@ export async function runCheckCore(
         attestedOk = attestedOkFrom(attested, input.pins) && sealed !== null;
         liveCollateralUnreachable = !attestedOk && attestedCollateralUnreachable(attested, input.pins);
         if (!attestedOk) {
-          return { kind: "initial_attestation_failed", attested, collateralUnreachable: liveCollateralUnreachable, initialAttestAt, apiKeySent: guarded.getApiKeySent() };
+          return { kind: "initial_attestation_failed", attested, collateralUnreachable: liveCollateralUnreachable, initialAttestAt: attestedAt, apiKeySent: guarded.getApiKeySent() };
         }
         try {
           answer = await doReceiptFetch();
@@ -1306,8 +1342,8 @@ export async function runCheckCore(
             return {
               kind: "receipt_fetch_failed",
               attested: attested as AttestedKeyset,
-              initialAttestAt,
-              fetch: { ok: false, asked: initialAttestAt, status: 0, pending: 0, unavailable: 0, waitedS: 0, detail: messageOf(retryError) },
+              initialAttestAt: attestedAt,
+              fetch: { ok: false, asked: attestedAt, status: 0, pending: 0, unavailable: 0, waitedS: 0, detail: messageOf(retryError) },
               apiKeySent: guarded.getApiKeySent(),
             };
           }
@@ -1322,8 +1358,8 @@ export async function runCheckCore(
         return {
           kind: "receipt_fetch_failed",
           attested: attested as AttestedKeyset,
-          initialAttestAt,
-          fetch: { ok: false, asked: initialAttestAt, status: 0, pending: 0, unavailable: 0, waitedS: 0, detail: messageOf(error) },
+          initialAttestAt: attestedAt,
+          fetch: { ok: false, asked: attestedAt, status: 0, pending: 0, unavailable: 0, waitedS: 0, detail: messageOf(error) },
           apiKeySent: guarded.getApiKeySent(),
         };
       } else {
@@ -1331,7 +1367,7 @@ export async function runCheckCore(
       }
     }
     if (!answer.ok) {
-      return { kind: "receipt_fetch_failed", attested: attested as AttestedKeyset, initialAttestAt, fetch: answer, apiKeySent: guarded.getApiKeySent() };
+      return { kind: "receipt_fetch_failed", attested: attested as AttestedKeyset, initialAttestAt: attestedAt, fetch: answer, apiKeySent: guarded.getApiKeySent() };
     }
     fetched = answer;
     receiptText = answer.text;
@@ -1343,7 +1379,7 @@ export async function runCheckCore(
   // If the receipt answer named a distinct replica (`x-gray-lane-origin`), attest that replica
   // BEFORE sending the API key to it for stored boot reports or peer records.
   const attestAt = laneOrigin ?? input.origin;
-  if (input.bootReport === null && attestAt.origin !== initialAttestAt.origin) {
+  if (input.bootReport === null && attestAt.origin !== attestedAt.origin) {
     const replica = await input.attestOrigin(attestAt, false);
     attested = replica.attested;
     fromCache = replica.fromCache;
@@ -1352,7 +1388,7 @@ export async function runCheckCore(
     attestedOk = attestedOkFrom(attested, input.pins) && sealed !== null;
     liveCollateralUnreachable = !attestedOk && attestedCollateralUnreachable(attested, input.pins);
     if ((!attestedOk || sealed === null) && !liveCollateralUnreachable) {
-      return { kind: "replica_attestation_failed", attested, initialAttestAt, attestAt, laneOrigin, fetched, apiKeySent: guarded.getApiKeySent() };
+      return { kind: "replica_attestation_failed", attested, initialAttestAt: attestedAt, attestAt, laneOrigin, laneOriginPinned: pinnedReplica !== null, fetched, apiKeySent: guarded.getApiKeySent() };
     }
   }
 
@@ -1421,7 +1457,7 @@ export async function runCheckCore(
         attestedOk = attestedOkFrom(attested, input.pins) && sealed !== null;
         liveCollateralUnreachable = !attestedOk && attestedCollateralUnreachable(attested, input.pins);
         if (!attestedOk || sealed === null) {
-          return { kind: "replica_attestation_failed", attested, initialAttestAt, attestAt, laneOrigin, fetched, apiKeySent: guarded.getApiKeySent() };
+          return { kind: "replica_attestation_failed", attested, initialAttestAt: attestedAt, attestAt, laneOrigin, laneOriginPinned: pinnedReplica !== null, fetched, apiKeySent: guarded.getApiKeySent() };
         }
       }
       stored = await verifyStoredBoot(guardedTransport, {
@@ -1445,7 +1481,7 @@ export async function runCheckCore(
   }
 
   if (stored !== null && !stored.ok && !stored.collateralUnreachable) {
-    return { kind: "stored_boot_failed", attested, attestedOk, attestAt, laneOrigin, fetched, stored, apiKeySent: guarded.getApiKeySent() };
+    return { kind: "stored_boot_failed", attested, attestedOk, attestAt, laneOrigin, laneOriginPinned: pinnedReplica !== null, fetched, stored, apiKeySent: guarded.getApiKeySent() };
   }
 
   const storedCollateralUnreachable = stored !== null && !stored.ok && stored.collateralUnreachable;
@@ -1653,6 +1689,7 @@ export async function runCheckCore(
     stored,
     fetched,
     laneOrigin,
+    laneOriginPinned: pinnedReplica !== null,
     attestAt,
     receipt,
     idCheck,

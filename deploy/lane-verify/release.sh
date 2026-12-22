@@ -7,7 +7,7 @@
 #
 #   deploy/lane-verify/release.sh --repository <registry>/<path> --out <directory>
 #       [--username <user> --password-file <file>] [--sign-key-file <file> [--sign-password-file <file>]]
-#       [--platforms linux/amd64,linux/arm64] [--docker <docker command>] [--dry-run]
+#       [--platforms linux/amd64,linux/arm64] [--docker <docker command>] [--layout-out <file>] [--dry-run]
 #
 #   --repository      where to push, e.g. ghcr.io/gray-ai-dev/gray-lane-verify (no default)
 #   --out             where the bundle goes: gray-lane-verify-<version>.mjs, its .sha256 (`<hex>  <file name>`) and,
@@ -22,6 +22,8 @@
 #   --sign-password-file  the key's password alone in a 0600 file, read into COSIGN_PASSWORD only; none: empty
 #   --platforms       default linux/amd64,linux/arm64 (the Dockerfile has no RUN step: no emulation)
 #   --docker          the docker command, when docker is not on the PATH as `docker`; default $DOCKER, else docker
+#   --layout-out      also write the image's OCI layout, the one that is (or, dry, would be) pushed, as a tar at <file>
+#                     (a new path outside --out), so its layers can be leak-gated before any push
 #   --dry-run         build the bundle and the image for every platform, print the bundle's sha256, each platform's
 #                     manifest digest and the index that would be pushed; push, sign and log in to nothing
 #
@@ -43,7 +45,7 @@
 set -euo pipefail
 umask 077
 die() { echo "release.sh: $*" >&2; exit 2; }
-repository="" out="" username="" password_file="" sign_key_file="" sign_password_file="" platforms=linux/amd64,linux/arm64 docker=${DOCKER:-docker} dry_run=0
+repository="" out="" username="" password_file="" sign_key_file="" sign_password_file="" platforms=linux/amd64,linux/arm64 docker=${DOCKER:-docker} dry_run=0 layout_out=""
 while [ $# -gt 0 ]; do
   case $1 in
     --repository) repository=${2:?}; shift 2 ;;
@@ -54,6 +56,7 @@ while [ $# -gt 0 ]; do
     --sign-password-file) sign_password_file=${2:?}; shift 2 ;;
     --platforms) platforms=${2:?}; shift 2 ;;
     --docker) docker=${2:?}; shift 2 ;;
+    --layout-out) layout_out=${2:?}; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
     -h | --help) awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0"; exit 0 ;;
     *) die "unknown argument $1 (--help lists the flags)" ;;
@@ -62,6 +65,14 @@ done
 [ -n "$repository" ] || die "--repository is required (e.g. ghcr.io/gray-ai-dev/gray-lane-verify)"
 [[ $repository =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+$ ]] || die "--repository must be <registry>/<path> in lower case, without a tag"
 [ -n "$out" ] || die "--out <directory> is required"
+if [ -n "$layout_out" ]; then
+  [ ! -e "$layout_out" ] && [ ! -L "$layout_out" ] || die "--layout-out $layout_out must be a new path"
+  # --out is created here (an empty or new directory, checked below), so a new --out is compared as well as an old one.
+  mkdir -p "$out" || die "cannot create --out $out"
+  out_real=$(cd "$out" && pwd -P) || die "cannot resolve --out $out"
+  layout_dir=$(cd "$(dirname "$layout_out")" 2>/dev/null && pwd -P) || die "the directory of --layout-out $layout_out must exist"
+  case "$layout_dir/" in "$out_real/"*) die "--layout-out must be outside --out" ;; esac
+fi
 if [ -e "$out" ]; then
   [ -d "$out" ] && [ -z "$(ls -A "$out")" ] || die "--out $out must be an empty or new directory"
 fi
@@ -179,12 +190,17 @@ for (const m of JSON.parse(blob).manifests) {
 }' "$layout") || die "the build's OCI layout holds no image index"
 index=${listing%%$'\n'*}
 [[ $index =~ ^sha256:[0-9a-f]{64}$ ]] || die "the build's OCI layout holds no image index"
-amd64=""
+amd64="" arm64=""
 while read -r platform digest; do
   echo "release.sh: $platform manifest $digest"
   [ "$platform" = linux/amd64 ] && amd64=$digest
+  [ "$platform" = linux/arm64 ] && arm64=$digest
 done <<<"${listing#*$'\n'}"
 echo "release.sh: index $index"
+if [ -n "$layout_out" ]; then
+  tar -C "$layout" -cf "$layout_out" . || die "could not write the OCI layout to $layout_out"
+  echo "release.sh: wrote the OCI layout of $index to $layout_out"
+fi
 
 mkdir -p "$out"
 cp "$bundle" "$out/$name"
@@ -199,6 +215,8 @@ write_release() { # <image reference>
     echo "notices_sha256=sha256:$notices_sum"
     echo "image=$1"
     echo "manifest_linux_amd64=$amd64"
+    # Recorded when built, so the release kit can leak-gate and then match each published platform's image.
+    [ -z "$arm64" ] || echo "manifest_linux_arm64=$arm64"
   } >"$out/release.txt"
 }
 source_ref="oci-layout://$layout@$index"

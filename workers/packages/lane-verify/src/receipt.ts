@@ -348,9 +348,10 @@ export function receiptVerdictOf(checks: readonly ReceiptCheck[]): ResponseRecei
  * - `relay_changes_truncated`: `relay_stack.changed` omitted values or dropped entries without a verifiable
  *   `relay_stack.changes_overflow` commitment;
  * - `mandatory_check_missing`: a mandatory check for an attested release with `receipt_events: ["relay_stack_v2"]`
- *   (such as `relay_stack.model` or an appended template's text) was absent so full replay could not complete.
+ *   (such as `relay_stack.model` or an appended template's text) was absent so full replay could not complete;
+ * - `peer_receipt_withheld`: the entry answered that it withholds an attempt's record, so that attempt was not checked.
  */
-export type PartialReason = "client_response_short" | "mandatory_check_missing" | "relay_changes_truncated";
+export type PartialReason = "client_response_short" | "mandatory_check_missing" | "relay_changes_truncated" | "peer_receipt_withheld";
 
 /**
  * What the response bytes of a `partial` verdict were (1.7.1): the receipt says the client left
@@ -461,7 +462,7 @@ export interface StackAttemptRecord {
   readonly changed: RelayStackChanges | null;
   /**
    * Overflow accounting and canonical SHA-256 commitments (`relay_stack.changes_overflow`) when `changed`
-   * omitted values or dropped entries past the 8 KiB inline cap, or null when absent.
+   * omitted values or dropped entries, or null when absent.
    */
   readonly changes_overflow: RelayStackChangesOverflow | null;
   /** Egress-verified requested and upstream model names (`relay_stack.model`), or null when absent. */
@@ -1400,7 +1401,7 @@ export function mergePartialReason(current: PartialReason | null, next: PartialR
   if (current === null) return next;
   if (next === null) return current;
   const rank = (r: PartialReason): number =>
-    r === "relay_changes_truncated" ? 3 : r === "mandatory_check_missing" ? 2 : 1;
+    r === "peer_receipt_withheld" ? 4 : r === "relay_changes_truncated" ? 3 : r === "mandatory_check_missing" ? 2 : 1;
   return rank(next) > rank(current) ? next : current;
 }
 
@@ -1671,7 +1672,7 @@ function stackChecks(
         checks.push(
           skip(
             `${id}:forwarded_body_jcs_sha256`,
-            `not recomputed: the deployment's changes exceeded the inline budget and are attested by the verified relay_stack.changes_overflow commitment ${ov.changes_sha256} (body_jcs_sha256 ${expected})`,
+            `not recomputed: the receipt does not carry the values of the deployment's changes; they are bound by the verified relay_stack.changes_overflow commitment ${ov.changes_sha256} (body_jcs_sha256 ${expected})`,
           ),
         );
         continue;

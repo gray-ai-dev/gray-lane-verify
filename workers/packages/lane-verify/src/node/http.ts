@@ -6,6 +6,7 @@
 import { createHash, X509Certificate } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import { checkServerIdentity as defaultCheckServerIdentity, type PeerCertificate, type TLSSocket } from "node:tls";
+import { LANE_ORIGIN_HEADER } from "../lane-origin.ts";
 import { VERSION } from "./version.ts";
 
 /** Largest attestation report body read over HTTPS. */
@@ -15,6 +16,11 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 export interface FetchedReport {
   readonly text: string;
   readonly spkiSha256: string;
+  /**
+   * The answer's `x-gray-lane-origin`, as sent and not yet read (`lane-origin.ts` reads it): the replica of an entry
+   * that answered. Absent when the answer had none.
+   */
+  readonly laneOrigin?: string;
 }
 
 /** One GET answer read up to a bound. */
@@ -182,7 +188,9 @@ export function httpsAttestation(
             settle(() => rejectPromise(new Error(`${url.origin} answered ${String(response.statusCode)}`)));
             return;
           }
-          settle(() => resolvePromise({ text: Buffer.concat(chunks, size).toString("utf8"), spkiSha256 }));
+          const named = response.headers[LANE_ORIGIN_HEADER];
+          const laneOrigin = typeof named === "string" ? named : undefined;
+          settle(() => resolvePromise({ text: Buffer.concat(chunks, size).toString("utf8"), spkiSha256, ...(laneOrigin === undefined ? {} : { laneOrigin }) }));
         });
       },
     );

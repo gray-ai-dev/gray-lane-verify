@@ -27,7 +27,10 @@
  * `check` is a customer's whole check of one answer in one command. With a receipt id (the answer's `x-receipt-id`)
  * it fetches the receipt with the key that made the request (`GRAY_API_KEY`, never a flag): at `--lane-origin` when
  * given (the answer's `x-gray-lane-origin`), else at `--origin`, where an entry with replicas names the replica that
- * answered in the same header and that replica is the one attested; a `503 receipt_pending` is asked again after its
+ * answered in the same header and that replica is the one attested. Without `--lane-origin`, the replica the first
+ * attestation answer names (`replicaNamedBy`) is attested at its own name and takes every later request: one shared
+ * name reaches replicas with distinct per-boot TLS keys, and each request stays pinned to the key attested for the
+ * host it goes to. A `503 receipt_pending` is asked again after its
  * `Retry-After`, for up to `--wait` seconds (default 30), and the same seconds cover the provider VM's records below.
  * With `--receipt` it reads a saved one. Then it does what
  * `receipt --origin [--lane-origin] --peers` does: attests the origin the receipt came from against Gray's signed
@@ -186,7 +189,8 @@
  * 3 (`receipt`, `check`) the receipt is valid but the request arrived through Gray's API, so it is not end to end,
  * 4 (`receipt --peers`, `check`) no check failed, and the entry no longer holds a peer record past its retention,
  * 5 (`receipt`, `check`) no check failed, and the `--response` bytes are shorter than what the entry queued for a client
- * that left (`served_as: client_left`), or a mandatory stack transparency check was missing/truncated,
+ * that left (`served_as: client_left`), or a mandatory stack transparency check was missing/truncated, or the entry
+ * withholds a peer record (`peer_receipt_withheld`),
  * 6 (`attest`, `receipt`, `check`) Intel PCS/PCCS collateral could not be reached and no non-collateral check failed,
  * 7 (`receipt`, `check`) the receipt's signature and keyset digest verified, no other check failed, and the receipt uses
  * a receipt version, translation policy, refusal code, or event kind this version of gray-lane-verify does not know.
@@ -537,7 +541,8 @@ function usage(): string {
     "            5 (receipt, check) PARTIAL: no check failed, and either the client left mid-answer",
     "            (client_response_short), provider request edits were truncated without an overflow",
     "            commitment, or a mandatory stack transparency check was missing",
-    "            (mandatory_check_missing),",
+    "            (mandatory_check_missing), or the entry withholds a provider's",
+    "            record (peer_receipt_withheld),",
     "            6 (attest, receipt, check) UNVERIFIED: Intel PCS/PCCS collateral was unreachable",
     "            and no non-collateral check failed (machine JSON carries collateral_unreachable: true;",
     "            GRAY_API_KEY is never sent to an unattested origin),",
@@ -1269,8 +1274,11 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
     (outcome.code === 0 || outcome.code === EXIT_NOT_END_TO_END || outcome.code === EXIT_PARTIAL) &&
     receipt.attestedUpstreams.length > 0;
   if (showAttestedUpstreams) printAttestedUpstreams(receipt.attestedUpstreams);
+  const relayChanged = relayChangedFields(shown.stack, peers);
+  if (relayChanged > 0) out(`relay_changes: the provider's deployment changed ${fieldsText(relayChanged)} of the request; listed above\n`);
   out(`VERDICT: ${outcome.verdict}\n`);
   const machine: JsonObject = {
+    relay_changed_fields: BigInt(relayChanged),
     ...withLaneOrigin(receiptMachine({ attested: used, attestedOk, pins, receipt: shown, note, extra: stored?.checks ?? [], failureSource: failedAttestation, includeAttestedUpstreams: showAttestedUpstreams }), laneOrigin),
     ...(stored === null || stored.machine === null ? {} : { stored_attestation: stored.machine }),
     ...(outcome.collateralUnreachable ? { verdict: outcome.verdict, collateral_unreachable: true } : {}),
@@ -1467,7 +1475,7 @@ async function attestFromOrigin(origin: URL, release: ReleaseList, ca: string | 
     nowSecs,
     quoteVerifier,
   });
-  return { verification, sealed, nonce, report };
+  return { verification, sealed, nonce, report, ...(fetched.laneOrigin === undefined ? {} : { laneOriginHeader: fetched.laneOrigin }) };
 }
 
 async function attestFromReport(report: Json, nonce: string, release: ReleaseList, nowSecs: bigint, quoteVerifier: QuoteVerifier): Promise<AttestedKeyset> {
@@ -1662,6 +1670,29 @@ function receiptMachine(input: {
     },
     checks: checks.map(checkValue),
   };
+}
+
+/** `1 field` or `N fields`. */
+function fieldsText(count: number): string {
+  return count === 1 ? "1 field" : `${String(count)} fields`;
+}
+
+/**
+ * The request fields the providers' deployments changed themselves (`relay_stack.changed`,
+ * docs/relay-request-changes.md), over the receipt's attempts and those of each provider's record: every body and header
+ * entry listed, and those the receipt counts without listing (`omitted`). Gray's own declared ops are not among them.
+ */
+function relayChangedFields(stack: StackReceiptSummary | null, peers: PeerReceiptsVerification | null): number {
+  let fields = 0;
+  const add = (summary: StackReceiptSummary | null | undefined): void => {
+    for (const attempt of summary?.attempts ?? []) {
+      if (attempt.changed === null) continue;
+      fields += attempt.changed.body.length + attempt.changed.headers.length + Number(attempt.changed.omitted);
+    }
+  };
+  add(stack);
+  for (const peer of peers?.peers ?? []) add(peer.stack);
+  return fields;
 }
 
 function stackMachine(stack: StackReceiptSummary): JsonObject {
@@ -2055,14 +2086,17 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
 
   const fetched = core.fetched;
   const laneOrigin = core.laneOrigin;
+  const laneOriginPinned = core.laneOriginPinned;
   const attestAt = core.attestAt;
   const fetchLine = (fetched === null
-    ? `receipt read from ${savedPath as string}\n`
+    ? (savedPath === null ? "" : `receipt read from ${savedPath}\n`)
     : `receipt fetched from ${fetched.asked.origin}${fetchWaits(fetched)}\n`)
     + (bootReportPath === null ? "" : `boot_report: ${transcriptText(bootReportPath)} (a saved /attestation answer): ${origin.origin} is not attested; the receipt is verified under that boot report and the release list alone\n`);
   const laneLine = laneOrigin === null
     ? ""
-    : `lane_origin: ${laneOrigin.origin} (${fetched?.named === true ? `named by the answer's ${LANE_ORIGIN_HEADER}` : LANE_ORIGIN_HEADER}, a replica of ${origin.origin})\n`;
+    : laneOriginPinned
+      ? `lane_origin: ${laneOrigin.origin} (a replica of ${origin.origin}, named by the ${LANE_ORIGIN_HEADER} header of the attestation answer; attested there, and every later request went to it)\n`
+      : `lane_origin: ${laneOrigin.origin} (${fetched?.named === true ? `named by the answer's ${LANE_ORIGIN_HEADER}` : LANE_ORIGIN_HEADER}, a replica of ${origin.origin})\n`;
   const checkMachine = (base: JsonObject, ok: boolean, verdict: string, peers: PeerReceiptsVerification | null): JsonObject => ({
     ...base,
     command: "check",
@@ -2070,6 +2104,7 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
     verdict,
     origin: origin.origin,
     ...(laneOrigin === null ? {} : { lane_origin: laneOrigin.origin }),
+    ...(laneOriginPinned ? { lane_origin_pinned: true } : {}),
     fetch: fetched === null ? null : { from: fetched.asked.origin, status: 200n, pending_answers: BigInt(fetched.pending), unavailable_answers: BigInt(fetched.unavailable), waited_s: BigInt(fetched.waitedS), lane_origin_named: fetched.named },
     release_key: releaseKeyHex,
     release_list: pinned.machine,
@@ -2175,6 +2210,10 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
       responseGiven: responseBytes !== undefined,
     });
   }
+  // Disclosed beside the verdict, which it does not change: a change the release allows passes, and the customer still
+  // sees that the provider's deployment made it. The VERDICT line itself stays one word for those who read it.
+  const relayChanged = relayChangedFields(shown.stack, peers);
+  if (relayChanged > 0) out(`relay_changes: the provider's deployment changed ${fieldsText(relayChanged)} of the request; listed above\n`);
   out(`VERDICT: ${verdict}\n`);
   const machine = checkMachine(receiptMachine({ attested: used, attestedOk: finalAttestedOk, pins, receipt: shown, note, extra: stored?.checks ?? [], failureSource: failedAttestation, includeAttestedUpstreams: showAttestedUpstreams }), ok, verdict, peers);
   const partialJson = outcome.code === EXIT_PARTIAL ? partialMachine(receipt, combinedPartialReason) : {};
@@ -2185,6 +2224,7 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
     ...(stored === null || stored.machine === null ? {} : { stored_attestation: stored.machine }),
     ...expiredMachine(peers),
     ...partialJson,
+    relay_changed_fields: BigInt(relayChanged),
     checks: [...idCheck.map(checkValue), ...(machine.checks as Json[])],
   })}\n`);
   return ok ? 0 : outcome.code;
@@ -2236,7 +2276,9 @@ function printCheckSummary(input: {
   const counted = new Map<string, number>();
   for (const path of rewrites) counted.set(path, (counted.get(path) ?? 0) + 1);
   const rewritten = [...counted].map(([path, count]) => (count === 1 ? transcriptText(path) : `${transcriptText(path)} (${String(count)} events)`)).join(", ");
-  out(`  changes    Gray declared ${String(requestOps + peerOps)} change(s) to the request; answer rewrites: ${rewritten === "" ? "none" : rewritten}\n`);
+  const relayChanged = relayChangedFields(input.receipt.stack, input.peers);
+  out(`  changes    Gray declared ${String(requestOps + peerOps)} change(s) to the request; `
+    + `the provider's deployment changed ${fieldsText(relayChanged)}${relayChanged === 0 ? "" : " (listed above under relay_changes)"}; answer rewrites: ${rewritten === "" ? "none" : rewritten}\n`);
   const formOps = input.receipt.modified.filter((op) => op.op === "set_form_field" || op.op === "remove_form_field");
   if (formOps.length > 0) {
     out(`  form       Gray changed the field(s) ${formOps.map((op) => transcriptText(op.path)).join(", ")} of your multipart form and no other byte, files included; `
