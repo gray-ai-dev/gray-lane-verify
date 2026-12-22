@@ -147,10 +147,13 @@ export {
 } from "./relay.ts";
 export { CONVERSATION_TEXT_KEYS, ConversationTextScan, MAX_COUNTED_KEYS } from "./conversation-text.ts";
 export {
+  ESTIMATED_UTF8_BYTES_PER_TOKEN,
   UTF8_BYTES_PER_TOKEN,
   buildNativeUsageObject,
   clampTokensToBound,
   countCanonicalRequestInputTokens,
+  estimateCanonicalRequestInputTokens,
+  estimatedTokensFromUtf8Bytes,
   responsesCarriedInputTokens,
   responsesOutputTextBytes,
   tokensFromUtf8Bytes,
@@ -296,3 +299,23 @@ export {
   isOutputCheck,
   isToolCallCheck,
 } from "./answer-checks.ts";
+export { TRANSLATED_BODY_MAX_BYTES } from "./translate/limits.ts";
+export {
+  TRANSLATION_PROTOCOLS,
+  checkClientRequest,
+  createClientStreamTranslator,
+  isTranslationProtocol,
+  scrubNativeRequest,
+  translateClientRequest,
+  translateClientResponse,
+  type ClientHeaders,
+  type ClientRequestTranslationOptions,
+  type ClientResponseContext,
+  type ClientStreamTranslator,
+  type HeaderRecord,
+  type ScrubbedNativeRequest,
+  type TranslatedClientRequest,
+  type TranslatedClientResponse,
+  type TranslationProtocol,
+  type UpstreamAuthHeader,
+} from "./translate/runtime.ts";

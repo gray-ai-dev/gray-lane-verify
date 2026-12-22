@@ -25,6 +25,7 @@ import {
 import { type EncodeOptions, encodeRequest } from "./encode.ts";
 import { type NamespacedToolName, flattenNamespacedTool } from "./ir.ts";
 import { Refusal, TRANSLATION_CODES } from "./refusal.ts";
+export { TRANSLATED_BODY_MAX_BYTES } from "./limits.ts";
 import { type ResponseContext, decodeResponse, mintedReasoningId, renderResponse } from "./response.ts";
 import { Carrier, splitId } from "./carrier.ts";
 
