@@ -116,13 +116,26 @@ version=$(git -C "$root" show "$sha:workers/packages/lane-verify/VERSION" 2>/dev
 name="gray-lane-verify-$version.mjs"
 image="$repository:$version"
 
+# The login lives in a throwaway config under $work only; it is logged out and deleted however the script ends (exit,
+# die, INT or TERM), with the archive and the OCI layout. Nothing is left in the local image store. The cleanup runs
+# under set -e, so no step of it may fail: a failed logout used to end the trap before the rm and left $work (with the
+# registry login of a real run) in TMPDIR. The logout runs only once DOCKER_CONFIG is ours, never on the caller's config.
+work=""
+cleanup() {
+  if [ -n "$work" ]; then
+    if [ "${DOCKER_CONFIG:-}" = "$work/docker" ]; then "${dk[@]}" logout "$registry" >/dev/null 2>&1 || true; fi
+    rm -rf "$work" 2>/dev/null || true
+    if [ -e "$work" ]; then echo "release.sh: could not delete $work" >&2; fi
+  fi
+  return 0
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 work=$(mktemp -d "${TMPDIR:-/tmp}/gray-lane-verify-release.XXXXXX")
-# The login lives in this throwaway config only; it is logged out and deleted however the script ends, with the
-# archive and the OCI layout. Nothing is left in the local image store.
 export DOCKER_CONFIG="$work/docker"
 mkdir -p "$DOCKER_CONFIG"
 export BUILDX_CONFIG="${BUILDX_CONFIG:-$HOME/.docker/buildx}"
-trap '"${dk[@]}" logout "$registry" >/dev/null 2>&1; rm -rf "$work" 2>/dev/null || true' EXIT
 cosign_config="$work/cosign"
 mkdir -p "$cosign_config"
 if [ "$dry_run" = 0 ]; then

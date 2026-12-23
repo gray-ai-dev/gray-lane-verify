@@ -10,7 +10,6 @@ import { randomBytes } from "node:crypto";
 import {
   adoptKeyset,
   parseAttestationReportText,
-  parseReceiptText,
   reportKeysetValue,
   type SealedKeyset,
 } from "@gray/attest";
@@ -40,7 +39,9 @@ import {
   type PeerReceiptsVerification,
 } from "../peer-receipt.ts";
 import {
+  isPriceGuardOnlyUnsupported,
   mergePartialReason,
+  parseReceiptTextForPeers,
   receiptVerdictOf,
   verifyResponseReceiptText,
   type FetchAttestedSessionResult,
@@ -121,7 +122,7 @@ export const EXIT_PARTIAL = 5;
 export const UNVERIFIED_VERDICT = "UNVERIFIED";
 /** The exit code of `UNVERIFIED_VERDICT`. */
 export const EXIT_UNVERIFIED = 6;
-/** `receipt` and `check`'s verdict when a genuinely signed receipt uses a version, policy, refusal code, or event kind this verifier does not know. */
+/** `receipt` and `check`'s verdict when a genuinely signed receipt uses a version, policy, refusal code, price_guard reason, or event kind this verifier does not know. */
 export const UNSUPPORTED_VERDICT = "UNSUPPORTED";
 /** The exit code of `UNSUPPORTED_VERDICT`. */
 export const EXIT_UNSUPPORTED = 7;
@@ -1006,16 +1007,17 @@ export async function fetchAndVerifyPeers(
     readonly expectedSpkiSha256?: string;
   },
 ): Promise<PeerReceiptsVerification> {
-  const parsed = parseReceiptText(input.receiptText);
-  if (input.receipt.verdict === "fail" || input.receipt.verdict === "unsupported" || !parsed.ok || input.receipt.receiptId === null) {
+  const parsed = parseReceiptTextForPeers(input.receiptText);
+  const unsupportedBlocksPeers = input.receipt.verdict === "unsupported" && !isPriceGuardOnlyUnsupported(input.receipt);
+  if (input.receipt.verdict === "fail" || unsupportedBlocksPeers || !parsed.ok || input.receipt.receiptId === null) {
     return {
       ok: false,
-      checks: [{ id: "peers", status: "skip", detail: input.receipt.verdict === "unsupported" ? "not checked: the outer receipt uses an unsupported feature" : "not checked: the outer receipt did not verify" }],
+      checks: [{ id: "peers", status: "skip", detail: unsupportedBlocksPeers ? "not checked: the outer receipt uses an unsupported feature" : "not checked: the outer receipt did not verify" }],
       peers: [],
       expired: [],
       tied: null,
       collateralUnreachable: false,
-      unsupported: input.receipt.verdict === "unsupported",
+      unsupported: unsupportedBlocksPeers,
     };
   }
   const outer = parsed.value;
@@ -1392,7 +1394,7 @@ export async function runCheckCore(
     }
   }
 
-  const outer = parseReceiptText(receiptText);
+  const outer = parseReceiptTextForPeers(receiptText);
   const peerCount = outer.ok ? peerNumbersToFetch(outer.value).length : 0;
   if (liveCollateralUnreachable && (input.apiKey !== null || peerCount > 0)) {
     apiKeyWithheld = true;
@@ -1536,7 +1538,8 @@ export async function runCheckCore(
 
   let peers: PeerReceiptsVerification | null = null;
   const skipPeers = input.skipPeersOnIdMismatch === true && idCheck?.status === "fail";
-  if (peerCount > 0 && !liveCollateralUnreachable && receipt.verdict !== "unsupported" && !skipPeers) {
+  const unsupportedBlocksPeers = receipt.verdict === "unsupported" && !isPriceGuardOnlyUnsupported(receipt);
+  if (peerCount > 0 && !liveCollateralUnreachable && !unsupportedBlocksPeers && !skipPeers) {
     if (receipt.verdict === "fail" && attested !== null) {
       // Never issue peer-list or peer-record network I/O after a confirmed outer receipt forgery:
       // a network timeout could otherwise mask the confirmed FAIL as UNVERIFIED.

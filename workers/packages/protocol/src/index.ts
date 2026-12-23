@@ -49,6 +49,7 @@ export { geminiBlockFinish, mapFinish } from "./finish.ts";
 export { GeminiRefusal, geminiBlockReason, isGeminiRefusal } from "./refusal.ts";
 export { AnswerEnd, type AnswerEndFailure, type AnswerEndReason, GEMINI_ACCOUNT_LIMITED, UNFINISHED_EMPTY, unfinished } from "./answer-end.ts";
 export {
+  SERVER_TOOL_INPUT_TOKENS_PER_USE,
   DEFAULT_UNBOUNDED_TOOL_USES,
   HOSTED_TOOL_NAMES,
   NO_PRICING_FEATURES,
@@ -200,6 +201,7 @@ export {
   dataUrlPayload,
   dimensions,
   familyTokens,
+  imageBoundFamily,
   imageFamily,
 } from "./images.ts";
 export { type CanonicalResponse, type ToolCall, parseProviderError, parseResponse } from "./response.ts";
@@ -217,6 +219,8 @@ export {
   TRANSLATOR_CALL_BYTES,
   TRANSLATOR_OP_BYTES,
   applyOutputCap,
+  carriedState,
+  carrierOrigin,
   checkRequest,
   errorFrame as translationErrorFrame,
   flattenNamespacedTool,

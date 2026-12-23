@@ -193,19 +193,20 @@
  * withholds a peer record (`peer_receipt_withheld`),
  * 6 (`attest`, `receipt`, `check`) Intel PCS/PCCS collateral could not be reached and no non-collateral check failed,
  * 7 (`receipt`, `check`) the receipt's signature and keyset digest verified, no other check failed, and the receipt uses
- * a receipt version, translation policy, refusal code, or event kind this version of gray-lane-verify does not know.
+ * a receipt version, translation policy, rewrite policy, refusal code, price_guard reason, or event kind this version
+ * of gray-lane-verify does not know.
  */
 import { randomBytes } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { parseAttestationReportText, parseReceiptText, RECEIPT_ARRIVAL_GRAY_API, sha256BareHex, utf8Bytes, type RelayStackChanges, type RelayStackChangesOverflow, type SealedKeyset } from "@gray/attest";
+import { parseAttestationReportText, RECEIPT_ARRIVAL_GRAY_API, sha256BareHex, utf8Bytes, type RelayStackChanges, type RelayStackChangesOverflow, type SealedKeyset } from "@gray/attest";
 import { get, isObject, parseStrict, toJsonString, type Json, type JsonObject } from "@gray/json";
 import { isRewriteApi } from "@gray/lane";
 import type { AttestationVerification, QuoteVerifier, VerifyCheck } from "../attestation.ts";
 import { ATTESTED_SESSION_VERSION, SESSION_ID_PATTERN, type VerifiedAttestedUpstream } from "../c8s/session.ts";
 import { LANE_ORIGIN_HEADER, readLaneOrigin } from "../lane-origin.ts";
-import { mergePartialReason, verifyResponseReceiptText, type PartialReason, type ReceiptCheck, type ReceiptProtocol, type StackReceiptSummary, type TemplateText } from "../receipt.ts";
+import { isPriceGuardOnlyUnsupported, mergePartialReason, verifyResponseReceiptText, type PartialReason, type ReceiptCheck, type ReceiptProtocol, type StackReceiptSummary, type TemplateText } from "../receipt.ts";
 import type { PeerReleaseList } from "../peer.ts";
 import { peerNumbersToFetch, type PeerReceiptsVerification } from "../peer-receipt.ts";
 import { isStackRelayImage, STACK_RELAY_ID_PATTERN, type StackBootResult } from "../stack-boot.ts";
@@ -548,7 +549,8 @@ function usage(): string {
     "            GRAY_API_KEY is never sent to an unattested origin),",
     "            7 (receipt, check) UNSUPPORTED: the receipt's signature and keyset digest verified,",
     "            no other check failed, and the receipt uses a receipt version, translation policy,",
-    "            refusal code, or event kind this version of gray-lane-verify does not know",
+    "            rewrite policy, refusal code, price_guard reason, or event kind this version of",
+    "            gray-lane-verify does not know",
     "",
   ].join("\n");
 }
@@ -1205,8 +1207,9 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
   const receipt = reconcileUnverifiedAttestedSessionChecks(rawReceipt, attestationCollateralUnreachable);
 
   let peers: PeerReceiptsVerification | null;
+  const unsupportedBlocksPeers = receipt.verdict === "unsupported" && !isPriceGuardOnlyUnsupported(receipt);
   try {
-    peers = peerFlags === null || origin === null || liveCollateralUnreachable || receipt.verdict === "unsupported"
+    peers = peerFlags === null || origin === null || liveCollateralUnreachable || unsupportedBlocksPeers
       ? null
       : await peerChecks({
           transport: guardedReceiptNet.transport,

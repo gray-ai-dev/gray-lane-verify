@@ -10,8 +10,8 @@
  */
 import { jcsBytes, jcsText, sha256BareHex, utf8Bytes } from "@gray/attest";
 import { get, isObject, readSerdeBytes, type Json, type JsonObject } from "@gray/json";
-import type { AttestedUpstreamAnchor } from "../release-list.ts";
-import type { C8sTrustAnchorSet } from "./types.ts";
+import type { AttestedUpstreamAnchor, C8sUpstreamAnchor } from "../release-list.ts";
+import { C8S_ATTEST_LB_VERSION, type C8sTrustAnchorSet } from "./types.ts";
 
 export const ATTESTED_SESSION_VERSION = "c8s-session/1" as const;
 export const SESSION_ID_PATTERN = /^[0-9a-f]{64}$/;
@@ -448,7 +448,9 @@ export async function verifyAttestedUpstreamSession(
     };
   }
 
-  const anchor = input.attestedUpstreams.find((entry) => entry.genesis === doc.log_genesis);
+  const anchor = input.attestedUpstreams.find(
+    (entry): entry is C8sUpstreamAnchor => entry.protocol === C8S_ATTEST_LB_VERSION && entry.genesis === doc.log_genesis,
+  );
   if (anchor === undefined) {
     return {
       ok: false,
