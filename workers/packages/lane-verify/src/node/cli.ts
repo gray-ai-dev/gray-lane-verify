@@ -190,7 +190,8 @@
  * 4 (`receipt --peers`, `check`) no check failed, and the entry no longer holds a peer record past its retention,
  * 5 (`receipt`, `check`) no check failed, and the `--response` bytes are shorter than what the entry queued for a client
  * that left (`served_as: client_left`), or a mandatory stack transparency check was missing/truncated, or the entry
- * withholds a peer record (`peer_receipt_withheld`),
+ * withholds a peer record (`peer_receipt_withheld`), or a `fides-cvm/v1` machine's attestation was checked by the entry,
+ * not by this verifier (`upstream_checked_by_entry`),
  * 6 (`attest`, `receipt`, `check`) Intel PCS/PCCS collateral could not be reached and no non-collateral check failed,
  * 7 (`receipt`, `check`) the receipt's signature and keyset digest verified, no other check failed, and the receipt uses
  * a receipt version, translation policy, rewrite policy, refusal code, price_guard reason, or event kind this version
@@ -204,7 +205,8 @@ import { parseAttestationReportText, RECEIPT_ARRIVAL_GRAY_API, sha256BareHex, ut
 import { get, isObject, parseStrict, toJsonString, type Json, type JsonObject } from "@gray/json";
 import { isRewriteApi } from "@gray/lane";
 import type { AttestationVerification, QuoteVerifier, VerifyCheck } from "../attestation.ts";
-import { ATTESTED_SESSION_VERSION, SESSION_ID_PATTERN, type VerifiedAttestedUpstream } from "../c8s/session.ts";
+import { ATTESTED_SESSION_VERSION, SESSION_ID_PATTERN, type VerifiedAttestedUpstream, type VerifiedC8sUpstream, type VerifiedFidesUpstream } from "../c8s/session.ts";
+import { FIDES_SESSION_VERSION } from "../fides/session.ts";
 import { LANE_ORIGIN_HEADER, readLaneOrigin } from "../lane-origin.ts";
 import { isPriceGuardOnlyUnsupported, mergePartialReason, verifyResponseReceiptText, type PartialReason, type ReceiptCheck, type ReceiptProtocol, type StackReceiptSummary, type TemplateText } from "../receipt.ts";
 import type { PeerReleaseList } from "../peer.ts";
@@ -519,9 +521,9 @@ function usage(): string {
     "                          the entry moved to another app id. The stored collateral must still have",
     "                          been checked at most two days before the receipt was served",
     "  --sessions <file>       pre-supplied attested upstream session document(s) for offline verification",
-    "                          or local overrides: either one raw canonical c8s-session/1 JSON file or a",
-    "                          JSON object mapping 64-hex session_id to its canonical JSON string (raw",
-    "                          bytes are never re-serialized)",
+    "                          or local overrides: one raw canonical c8s-session/1 or fides-session/1 JSON",
+    "                          file, or a JSON object mapping 64-hex session_id to its canonical JSON",
+    "                          string (raw bytes are never re-serialized)",
     "",
     "  --pccs <url>            Intel PCS/PCCS base URL (https only; defaults to GRAY_PCCS_URL, else Intel PCS)",
     "  --collateral-cache <dir>  cache verified DCAP collateral on disk until its signed nextUpdate",
@@ -543,7 +545,8 @@ function usage(): string {
     "            (client_response_short), provider request edits were truncated without an overflow",
     "            commitment, or a mandatory stack transparency check was missing",
     "            (mandatory_check_missing), or the entry withholds a provider's",
-    "            record (peer_receipt_withheld),",
+    "            record (peer_receipt_withheld), or a fides-cvm/v1 machine's attestation was",
+    "            checked by the entry, not by this verifier (upstream_checked_by_entry),",
     "            6 (attest, receipt, check) UNVERIFIED: Intel PCS/PCCS collateral was unreachable",
     "            and no non-collateral check failed (machine JSON carries collateral_unreachable: true;",
     "            GRAY_API_KEY is never sent to an unattested origin),",
@@ -1542,8 +1545,22 @@ async function storedFor(input: {
   });
 }
 
+/**
+ * What a `fides-cvm/v1` line can claim. The entry verified the machine's evidence; the receipt check verifies the
+ * entry's signed record of it against the release list, not the evidence.
+ */
+export const FIDES_UPSTREAM_CHECKED_BY =
+  "the entry verified this machine's attestation evidence when it connected; this check verifies the entry's signed record against the release list, not the evidence itself";
+
 function printAttestedUpstreams(upstreams: readonly VerifiedAttestedUpstream[]): void {
   for (const upstream of upstreams) {
+    if (upstream.protocol === "fides-cvm/v1") {
+      out(
+        `attested_upstream: protocol=fides-cvm/v1 anchor=${safeToken(upstream.anchorId)} model=${transcriptText(upstream.modelId)} build=${transcriptText(upstream.model)}@${transcriptText(upstream.revision)} allowlist_version=${String(upstream.allowlistVersion)} session=${safeToken(upstream.sessionId)}\n`,
+      );
+      out(`  checked_by: ${FIDES_UPSTREAM_CHECKED_BY}\n`);
+      continue;
+    }
     const scopePart = upstream.cacheScopeSha256 === undefined ? "" : ` cache_scope_sha256=${safeToken(upstream.cacheScopeSha256)}`;
     out(
       `attested_upstream: cluster=${safeToken(upstream.providerCluster)} anchor=${safeToken(upstream.anchorId)} model=${transcriptText(upstream.modelId)} seq=${String(upstream.logSeq)} session=${safeToken(upstream.sessionId)}${scopePart}\n`,
@@ -1551,7 +1568,38 @@ function printAttestedUpstreams(upstreams: readonly VerifiedAttestedUpstream[]):
   }
 }
 
-function attestedUpstreamsMachine(upstreams: readonly VerifiedAttestedUpstream[]): Json {
+/**
+ * A receipt's verified upstreams for the JSON line: `attested_upstreams` keeps its `c8s/attest-lb/v1` shape, and the
+ * `fides-cvm/v1` ones go under `fides_upstreams`. Each key is present only when it has an entry.
+ */
+function upstreamsMachine(upstreams: readonly VerifiedAttestedUpstream[]): JsonObject {
+  const c8s = upstreams.filter((upstream): upstream is VerifiedC8sUpstream => upstream.protocol !== "fides-cvm/v1");
+  const fides = upstreams.filter((upstream): upstream is VerifiedFidesUpstream => upstream.protocol === "fides-cvm/v1");
+  return {
+    ...(c8s.length > 0 ? { attested_upstreams: attestedUpstreamsMachine(c8s) } : {}),
+    ...(fides.length > 0 ? { fides_upstreams: fidesUpstreamsMachine(fides) } : {}),
+  };
+}
+
+function fidesUpstreamsMachine(upstreams: readonly VerifiedFidesUpstream[]): Json {
+  return upstreams.map((upstream) => ({
+      protocol: "fides-cvm/v1",
+      session_id: safeToken(upstream.sessionId),
+      model_id: transcriptText(upstream.modelId),
+      anchor_id: safeToken(upstream.anchorId),
+      allowlist_version: BigInt(upstream.allowlistVersion),
+      allowlist_sha256: safeToken(upstream.allowlistSha256),
+      serving_spki_sha256: safeToken(upstream.servingSpkiSha256),
+      model: transcriptText(upstream.model),
+      revision: transcriptText(upstream.revision),
+      manifest_sha256: safeToken(upstream.manifestSha256),
+      not_before_ms: BigInt(upstream.notBeforeMs),
+      not_after_ms: BigInt(upstream.notAfterMs),
+      checked_by: FIDES_UPSTREAM_CHECKED_BY,
+    })) as unknown as Json;
+}
+
+function attestedUpstreamsMachine(upstreams: readonly VerifiedC8sUpstream[]): Json {
   return upstreams.map((upstream) => ({
     session_id: safeToken(upstream.sessionId),
     provider_cluster: safeToken(upstream.providerCluster),
@@ -1660,7 +1708,7 @@ function receiptMachine(input: {
     // token-only here for the same reason as template ids.
     stack: receipt?.stack === null || receipt?.stack === undefined ? null : stackMachine(receipt.stack),
     ...(input.includeAttestedUpstreams === true && receipt !== null && receipt.attestedUpstreams.length > 0
-      ? { attested_upstreams: attestedUpstreamsMachine(receipt.attestedUpstreams) }
+      ? upstreamsMachine(receipt.attestedUpstreams)
       : {}),
     attestation: {
       ok: input.attestedOk,
@@ -2349,11 +2397,11 @@ export function loadAttestedSessionsFile(path: string): Map<string, string> {
   }
   if (!isObject(parsed)) {
     throw new UsageError(
-      `--sessions ${path} must be a single ${ATTESTED_SESSION_VERSION} JSON document or a JSON object mapping 64-hex session_id to canonical JSON string`,
+      `--sessions ${path} must be a single ${ATTESTED_SESSION_VERSION} or ${FIDES_SESSION_VERSION} JSON document or a JSON object mapping 64-hex session_id to canonical JSON string`,
     );
   }
   const sessions = new Map<string, string>();
-  if (get(parsed, "version") === ATTESTED_SESSION_VERSION) {
+  if (get(parsed, "version") === ATTESTED_SESSION_VERSION || get(parsed, "version") === FIDES_SESSION_VERSION) {
     sessions.set(sha256BareHex(utf8Bytes(rawText)), rawText);
     return sessions;
   }
