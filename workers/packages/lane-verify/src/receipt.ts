@@ -2720,6 +2720,7 @@ async function verifyAttestedUpstreamsInReceipt(input: {
         readonly sessionId: string;
         readonly modelId: string;
         readonly required: boolean;
+        readonly cacheScopeSha256?: string;
       }
     | { readonly ok: false; readonly checkId: string; readonly detail: string };
 
@@ -2731,6 +2732,7 @@ async function verifyAttestedUpstreamsInReceipt(input: {
     const sessionId = get(ev, "session_id");
     const modelId = get(ev, "model_id");
     const required = get(ev, "required");
+    const cacheScopeSha256 = get(ev, "cache_scope_sha256");
     if (typeof sessionId !== "string" || !SESSION_ID_PATTERN.test(sessionId)) {
       parsedEntries.push({
         ok: false,
@@ -2755,8 +2757,23 @@ async function verifyAttestedUpstreamsInReceipt(input: {
       });
       continue;
     }
+    if (cacheScopeSha256 !== undefined && (typeof cacheScopeSha256 !== "string" || !SESSION_ID_PATTERN.test(cacheScopeSha256))) {
+      parsedEntries.push({
+        ok: false,
+        checkId,
+        detail: "invalid_cache_scope_sha256: upstream.verified event has malformed 64-hex cache_scope_sha256",
+      });
+      continue;
+    }
     uniqueSessionIds.add(sessionId);
-    parsedEntries.push({ ok: true, checkId, sessionId, modelId, required });
+    parsedEntries.push({
+      ok: true,
+      checkId,
+      sessionId,
+      modelId,
+      required,
+      ...(cacheScopeSha256 !== undefined ? { cacheScopeSha256 } : {}),
+    });
   }
 
   if (uniqueSessionIds.size > ATTESTED_SESSIONS_PER_RECEIPT_MAX) {
@@ -2830,7 +2847,12 @@ async function verifyAttestedUpstreamsInReceipt(input: {
       continue;
     }
     const verified = await verifyAttestedUpstreamSession({
-      event: { sessionId: entry.sessionId, modelId: entry.modelId, required: entry.required },
+      event: {
+        sessionId: entry.sessionId,
+        modelId: entry.modelId,
+        required: entry.required,
+        ...(entry.cacheScopeSha256 !== undefined ? { cacheScopeSha256: entry.cacheScopeSha256 } : {}),
+      },
       servedAt,
       canonicalText: resolved.text,
       attestedUpstreams,
@@ -2844,7 +2866,7 @@ async function verifyAttestedUpstreamsInReceipt(input: {
     checks.push(
       pass(
         entry.checkId,
-        `cluster=${verified.verified.providerCluster} anchor=${verified.verified.anchorId} model=${verified.verified.modelId} seq=${verified.verified.logSeq} session=${verified.verified.sessionId.slice(0, 12)}...`,
+        `cluster=${verified.verified.providerCluster} anchor=${verified.verified.anchorId} model=${verified.verified.modelId} seq=${verified.verified.logSeq} session=${verified.verified.sessionId.slice(0, 12)}...${verified.verified.cacheScopeSha256 !== undefined ? ` cache_scope=${verified.verified.cacheScopeSha256.slice(0, 12)}...` : ""}`,
       ),
     );
   }

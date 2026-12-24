@@ -1544,8 +1544,9 @@ async function storedFor(input: {
 
 function printAttestedUpstreams(upstreams: readonly VerifiedAttestedUpstream[]): void {
   for (const upstream of upstreams) {
+    const scopePart = upstream.cacheScopeSha256 === undefined ? "" : ` cache_scope_sha256=${safeToken(upstream.cacheScopeSha256)}`;
     out(
-      `attested_upstream: cluster=${safeToken(upstream.providerCluster)} anchor=${safeToken(upstream.anchorId)} model=${transcriptText(upstream.modelId)} seq=${String(upstream.logSeq)} session=${safeToken(upstream.sessionId)}\n`,
+      `attested_upstream: cluster=${safeToken(upstream.providerCluster)} anchor=${safeToken(upstream.anchorId)} model=${transcriptText(upstream.modelId)} seq=${String(upstream.logSeq)} session=${safeToken(upstream.sessionId)}${scopePart}\n`,
     );
   }
 }
@@ -1561,6 +1562,7 @@ function attestedUpstreamsMachine(upstreams: readonly VerifiedAttestedUpstream[]
     anchor_set_digest: safeToken(upstream.anchorSetDigest),
     not_before_ms: BigInt(upstream.notBeforeMs),
     not_after_ms: BigInt(upstream.notAfterMs),
+    ...(upstream.cacheScopeSha256 === undefined ? {} : { cache_scope_sha256: safeToken(upstream.cacheScopeSha256) }),
   })) as unknown as Json;
 }
 
