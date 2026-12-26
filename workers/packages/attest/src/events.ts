@@ -97,7 +97,7 @@ export type TranslatedApi = (typeof TRANSLATED_APIS)[number];
 
 /**
  * The published translations a `request.translated` may name (`declared_in`): the translation code and the ops it allows
- * on a translated body (@gray/lane `GRAY_LANE_TRANSLATION_V1` through `GRAY_LANE_TRANSLATION_V8`).
+ * on a translated body (@gray/lane `GRAY_LANE_TRANSLATION_V1` through `GRAY_LANE_TRANSLATION_V9`).
  * Each id is one translation's output, which never changes: the entry chooses via `@gray/lane`
  * `translationPolicyForRequest` (`v2` by default, `v3` for Responses requests with top-level `client_metadata`, `v4`
  * for Gemini requests carrying `role: "model"` `functionResponse`-only turns and Responses Codex tool shapes, `v5`
@@ -107,9 +107,10 @@ export type TranslatedApi = (typeof TRANSLATED_APIS)[number];
  * that accept `"none"`, `v7` for Responses freeform `custom` tools, Anthropic adaptive thinking on Claude 4.7+/5.x/
  * Fable/Mythos models, legacy Anthropic placeholder `max_tokens` preservation when reasoning budget >= 4096 and cap is
  * omitted, Chat leading-system / consecutive-user merging, and folding mid-turn system/developer messages into user
- * turns, `v8` for Anthropic Messages `thinking.display`, tool `defer_loading` / `eager_input_streaming`,
- * `messages[].role === "system"`, `tool_use.caller`, and `tool_result` `tool_reference` blocks), and a verifier
- * replays a receipt with the one it names and fails one that names an id it does not carry.
+ * turns, `v8` for Anthropic Messages `thinking.display` (`"summarized"` / `"omitted"` / `null`), tool `defer_loading` /
+ * `eager_input_streaming`, `messages[].role === "system"`, `tool_use.caller`, and `tool_result` `tool_reference`
+ * blocks, `v9` for Anthropic Messages `thinking.display: "updates"` and top-level `safeguards`), and a verifier replays a receipt with the one it
+ * names and fails one that names an id it does not carry.
  */
 export const TRANSLATION_POLICIES = Object.freeze([
   "gray-lane-translation-v1",
@@ -120,6 +121,7 @@ export const TRANSLATION_POLICIES = Object.freeze([
   "gray-lane-translation-v6",
   "gray-lane-translation-v7",
   "gray-lane-translation-v8",
+  "gray-lane-translation-v9",
 ] as const);
 
 export type TranslationPolicyId = (typeof TRANSLATION_POLICIES)[number];

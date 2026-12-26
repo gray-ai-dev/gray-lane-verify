@@ -253,6 +253,7 @@ import {
   sealedFromReport,
   transcriptText,
   verifyReport,
+  nodeFidesQuoteVerifierFor,
   verifyStoredBoot,
   type AttestedKeyset,
   type CheckLine,
@@ -263,6 +264,7 @@ import { DEFAULT_ORIGIN, KNOWN_ENTRIES, knownEntry, knownEntryForLaneOrigin, typ
 import { MAX_REPORT_BYTES, NODE_NET, type CliNet, type FetchedReport, type FetchedText } from "./http.ts";
 import { fetchThroughTunnel, TunnelRefusedError, tunnelOrigin } from "./tunnel.ts";
 import { VERSION, versionLine } from "./version.ts";
+import { FIDES_EVIDENCE_LIMITS, parseFidesEvidenceBundle } from "../fides/evidence-record.ts";
 
 export {
   EXIT_EXPIRED,
@@ -1040,7 +1042,7 @@ function emitKeyedExpiryFailure(input: {
 }
 
 async function receiptCommand(args: ParsedArgs): Promise<number> {
-  assertFlags(args, ["request", "origin", "lane-origin", "report", "nonce", "boot-report", "allow", "accept-os-unpinned", "release-key", "allow-freshness", "freshness-key", "response", "templates", "sessions", "protocol", "ca", "now", "pccs", "collateral-cache", "verifier-module", "peers", "allow-stack", "allow-stack-freshness", "provider-key", "wait"]);
+  assertFlags(args, ["request", "origin", "lane-origin", "report", "nonce", "boot-report", "allow", "accept-os-unpinned", "release-key", "allow-freshness", "freshness-key", "response", "templates", "sessions", "fides-evidence", "protocol", "ca", "now", "pccs", "collateral-cache", "verifier-module", "peers", "allow-stack", "allow-stack-freshness", "provider-key", "wait"]);
   if (args.positional.length !== 1) throw new UsageError("receipt needs exactly one receipt file");
   const receiptPath = args.positional[0] as string;
   const receiptText = readText(receiptPath, "receipt");
@@ -1072,6 +1074,7 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
   const waitS = args.flags.has("wait") ? parseWait(args.flags.get("wait") as string) : DEFAULT_WAIT_S;
   const ca = args.flags.has("ca") ? readText(args.flags.get("ca") as string, "CA certificate") : undefined;
   const attestedSessions = args.flags.has("sessions") ? loadAttestedSessionsFile(args.flags.get("sessions") as string) : undefined;
+  const fidesEvidence = args.flags.has("fides-evidence") ? loadFidesEvidenceFile(args.flags.get("fides-evidence") as string) : undefined;
   const clock = makeCommandClock(args);
   const nowSecs = clock.startSecs;
   if (pins.releaseKey === null) throw new UsageError("--allow needs --release-key <64 hex>: the signed release list Gray publishes");
@@ -1186,6 +1189,8 @@ async function receiptCommand(args: ParsedArgs): Promise<number> {
     expectedKeysetDigest: keyset.digest,
     attestedUpstreams: release.attestedUpstreams,
     ...(attestedSessions === undefined ? {} : { attestedSessions }),
+    ...(fidesEvidence === undefined ? {} : { fidesEvidence }),
+    fidesQuoteVerifierFor: nodeFidesQuoteVerifierFor,
     ...(origin !== null && attestedOk
       ? {
           fetchAttestedSession: (sessionId: string) =>
@@ -1935,7 +1940,7 @@ function fetchWaits(fetched: { readonly pending: number; readonly unavailable: n
 }
 
 async function checkCommand(given: ParsedArgs): Promise<number> {
-  assertFlags(given, ["receipt", "boot-report", "request", "origin", "lane-origin", "response", "wait", "templates", "sessions", "protocol", "allow", "release-key", "allow-freshness", "freshness-key", "allow-stack", "allow-stack-freshness", "provider-key", "accept-os-unpinned", "ca", "now", "pccs", "collateral-cache", "verifier-module"]);
+  assertFlags(given, ["receipt", "boot-report", "request", "origin", "lane-origin", "response", "wait", "templates", "sessions", "fides-evidence", "protocol", "allow", "release-key", "allow-freshness", "freshness-key", "allow-stack", "allow-stack-freshness", "provider-key", "accept-os-unpinned", "ca", "now", "pccs", "collateral-cache", "verifier-module"]);
   if (given.positional.length > 1) throw new UsageError("check takes one receipt id");
   const receiptId = given.positional[0] ?? null;
   const savedPath = given.flags.get("receipt") ?? null;
@@ -1978,6 +1983,7 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
   const responseBytes = args.flags.has("response") ? readBytes(args.flags.get("response") as string, "response body") : undefined;
   const templates = args.flags.has("templates") ? loadTemplates(args.flags.get("templates") as string) : [];
   const attestedSessions = args.flags.has("sessions") ? loadAttestedSessionsFile(args.flags.get("sessions") as string) : undefined;
+  const fidesEvidence = args.flags.has("fides-evidence") ? loadFidesEvidenceFile(args.flags.get("fides-evidence") as string) : undefined;
   const protocol = args.flags.has("protocol") ? parseProtocol(args.flags.get("protocol") as string) : undefined;
   const savedText = savedPath === null ? null : readText(savedPath, "receipt");
   const bootReport = bootReportPath === null ? null : { path: bootReportPath, text: readText(bootReportPath, "boot report") };
@@ -2006,6 +2012,8 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
       ...(responseBytes === undefined ? {} : { responseBytes }),
       templates,
       ...(attestedSessions === undefined ? {} : { attestedSessions }),
+      ...(fidesEvidence === undefined ? {} : { fidesEvidence }),
+      fidesQuoteVerifierFor: nodeFidesQuoteVerifierFor,
       ...(protocol === undefined ? {} : { protocol }),
       release: pinned.list,
       releaseCurrentUntil: pinned.currentUntil,
@@ -2361,6 +2369,25 @@ function printCheckSummary(input: {
 }
 
 const MAX_SESSIONS_FILE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * 1.26.0: `--fides-evidence <file>`: one `fides-evidence-bundle/1` as the entry gives it (its owner's
+ * `GET /v1/aci/receipts/<id>/upstream-evidence/<session id>`), keyed by the session its record names.
+ */
+export function loadFidesEvidenceFile(path: string): Map<string, string> {
+  let text: string;
+  try {
+    const info = statSync(path);
+    if (info.isFile() && info.size > FIDES_EVIDENCE_LIMITS.MAX_BUNDLE_BYTES) throw new UsageError(`--fides-evidence ${path} is larger than ${FIDES_EVIDENCE_LIMITS.MAX_BUNDLE_BYTES} bytes`);
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(path));
+  } catch (error) {
+    if (error instanceof UsageError) throw error;
+    throw new UsageError(`cannot read fides evidence ${path}: ${messageOf(error)}`);
+  }
+  const bundle = parseFidesEvidenceBundle(text);
+  if (bundle === null) throw new UsageError(`--fides-evidence ${path} is not a fides-evidence-bundle/1`);
+  return new Map([[bundle.record.session_id, text]]);
+}
 
 /**
  * Load `--sessions <file>`: either one raw canonical `c8s-session/1` JSON document (stored

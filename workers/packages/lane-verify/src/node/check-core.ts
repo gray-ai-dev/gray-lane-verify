@@ -23,6 +23,7 @@ import {
   type VerifyCheck,
 } from "../attestation.ts";
 import { SESSION_ID_PATTERN, SESSION_OBJECT_MAX_BYTES } from "../c8s/session.ts";
+import { FIDES_EVIDENCE_LIMITS, FIDES_EVIDENCE_NOT_KEPT, FIDES_EVIDENCE_NOT_SERVED, fidesEvidencePath } from "../fides/evidence-record.ts";
 import { LANE_ORIGIN_HEADER, readLaneOrigin } from "../lane-origin.ts";
 import type { PeerReleaseList } from "../peer.ts";
 import {
@@ -1066,6 +1067,49 @@ export async function fetchAndVerifyPeers(
   });
 }
 
+/**
+ * 1.26.0: `fidesQuoteVerifierFor` for Node: dcap-qvl over the Intel collateral an entry kept, loaded only when a fides
+ * session's evidence is checked.
+ */
+export function nodeFidesQuoteVerifierFor(collateral: Json, nowSecs: number): QuoteVerifier {
+  return async (request) => (await import("../dcap.ts")).fidesKeptCollateralQuoteVerifier(collateral, nowSecs)(request);
+}
+
+/** The receipt's own `receipt_id`, or null for a text that is not a receipt. */
+function receiptIdOf(text: string): string | null {
+  try {
+    const id = get(parseSerde(text), "receipt_id");
+    return typeof id === "string" ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 1.26.0: the evidence an entry kept of one fides session the receipt cites, read with the key that made the request
+ * (`GET /v1/aci/receipts/<receipt id>/upstream-evidence/<session id>`). The entry's 404 codes say whether it no longer
+ * keeps it or does not give it out.
+ */
+export async function fetchFidesEvidenceWithKey(
+  transport: CliNet,
+  input: { readonly origin: URL; readonly receiptId: string; readonly sessionId: string; readonly apiKey: string; readonly ca: string | undefined; readonly signal?: AbortSignal; readonly expectedSpkiSha256?: string },
+): Promise<FetchAttestedSessionResult> {
+  if (!SESSION_ID_PATTERN.test(input.sessionId)) return { ok: false, reason: "invalid_session_id", retryable: false };
+  const url = new URL(fidesEvidencePath(input.receiptId, input.sessionId), input.origin.origin);
+  let fetched: FetchedText;
+  try {
+    fetched = await transport.getWithKey(url, input.apiKey, input.ca, FIDES_EVIDENCE_LIMITS.MAX_BUNDLE_BYTES, input.signal, input.expectedSpkiSha256);
+  } catch (error) {
+    if (input.signal?.aborted || isKeyedDispatchExpiredError(error)) throw error;
+    return { ok: false, reason: `network_error: ${messageOf(error)}`, retryable: true };
+  }
+  if (fetched.status === 200) return { ok: true, text: fetched.text };
+  const code = exactErrorCode(fetched.text);
+  if (fetched.status === 404 && code === FIDES_EVIDENCE_NOT_KEPT) return { ok: false, reason: "not_kept", retryable: false };
+  if (fetched.status === 404 && code === FIDES_EVIDENCE_NOT_SERVED) return { ok: false, reason: "not_served", retryable: false };
+  return { ok: false, reason: `http_${String(fetched.status)}${errorCodeOf(fetched.text)}`, retryable: fetched.status >= 500 };
+}
+
 export interface RunCheckCoreInput {
   readonly origin: URL;
   readonly laneOriginGiven: URL | null;
@@ -1103,6 +1147,10 @@ export interface RunCheckCoreInput {
     origin: URL,
     expectedSpkiSha256?: string,
   ) => Promise<FetchAttestedSessionResult>;
+  /** 1.26.0: `fides-evidence-bundle/1` texts by session id (`--fides-evidence`); others are fetched with the key. */
+  readonly fidesEvidence?: ReadonlyMap<string, string>;
+  /** 1.26.0: a DCAP quote verifier over an entry's kept Intel collateral at a time; without it fides lines stay PARTIAL. */
+  readonly fidesQuoteVerifierFor?: (collateral: Json, nowSecs: number) => QuoteVerifier;
 }
 
 export type RunCheckCoreResult =
@@ -1514,6 +1562,21 @@ export async function runCheckCore(
                 sessionWaitedS += seconds;
               },
             });
+  // 1.26.0: the evidence of a fides session, read with the key that made the request, for the receipt it is about.
+  const evidenceReceiptId = receiptIdOf(receiptText);
+  const fetchFidesEvidence =
+    input.apiKey === null || evidenceReceiptId === null || input.bootReport !== null || earlyReceiptIdMismatch || !finalAttestedOk
+      ? undefined
+      : (sessionId: string) =>
+          fetchFidesEvidenceWithKey(guardedTransport, {
+            origin: attestAt,
+            receiptId: evidenceReceiptId,
+            sessionId,
+            apiKey: input.apiKey!,
+            ca: input.ca,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+            ...(sessionExpectedSpki === undefined ? {} : { expectedSpkiSha256: sessionExpectedSpki }),
+          });
   const rawReceipt = await verifyResponseReceiptText(receiptText, {
     receivedBody: input.receivedBody,
     templates: input.templates,
@@ -1522,6 +1585,9 @@ export async function runCheckCore(
     attestedUpstreams: input.release.attestedUpstreams,
     ...(input.attestedSessions === undefined ? {} : { attestedSessions: input.attestedSessions }),
     ...(fetchAttestedSession === undefined ? {} : { fetchAttestedSession }),
+    ...(input.fidesEvidence === undefined ? {} : { fidesEvidence: input.fidesEvidence }),
+    ...(fetchFidesEvidence === undefined ? {} : { fetchFidesEvidence }),
+    ...(input.fidesQuoteVerifierFor === undefined ? {} : { fidesQuoteVerifierFor: input.fidesQuoteVerifierFor }),
     ...(relayImage === undefined ? {} : { expectedRelayImage: relayImage }),
     ...(requireStackTransparency ? { requireStackTransparency: true } : {}),
     ...(input.responseBytes === undefined ? {} : { responseBytes: input.responseBytes }),
