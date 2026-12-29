@@ -76,7 +76,7 @@ import {
   type TranslationPolicyId,
 } from "@gray/attest";
 import { applyDeclaredChanges, type GrayRewriteOp } from "./changes.ts";
-import { GRAY_LANE_REWRITES_V1, validateRewritePolicy, type LaneRewritePolicy } from "./policy.ts";
+import { CACHE_SALT_BYTES, GRAY_LANE_REWRITES_V1, validateRewritePolicy, type LaneRewritePolicy } from "./policy.ts";
 import { isLaneProtocol } from "./protocol.ts";
 import { encodeUtf8 } from "./utf8.ts";
 
@@ -176,6 +176,31 @@ if (GRAY_LANE_TRANSLATION_V8.id !== GRAY_LANE_TRANSLATION_V8_ID) throw new Error
 export const GRAY_LANE_TRANSLATION_V9: LaneRewritePolicy = validateRewritePolicy({ id: "gray-lane-translation-v9", version: 9, protocols: TRANSLATED_BODY_RULES });
 export const GRAY_LANE_TRANSLATION_V9_ID = "gray-lane-translation-v9" as const;
 if (GRAY_LANE_TRANSLATION_V9.id !== GRAY_LANE_TRANSLATION_V9_ID) throw new Error("gray-lane-translation-v9's id");
+
+/** The path of the cache scope v10 writes on a translated Chat body (@gray/gateway `FIDES_CACHE_SALT_PATH`). */
+export const TRANSLATED_CACHE_SALT_PATH = "/cache_salt";
+
+/** v1's ops on a translated body, and on Chat one `insert_member /cache_salt` of exactly 22 bytes. */
+const TRANSLATED_BODY_RULES_V10 = {
+  ...TRANSLATED_BODY_RULES,
+  open_ai_chat: [
+    ...TRANSLATED_BODY_RULES.open_ai_chat,
+    { op: "insert_member", path: TRANSLATED_CACHE_SALT_PATH, value: { kind: "string", min_bytes: CACHE_SALT_BYTES, max_bytes: CACHE_SALT_BYTES, forbid_control: true } },
+  ],
+};
+
+/**
+ * `gray-lane-translation-v10`: v9's translation (the same code, `translateRequest` and `applyOutputCap`), and after it,
+ * on a Chat body, one `insert_member /cache_salt` of exactly 22 bytes: the workspace's cache scope for an attested
+ * `fides-cvm/v1` upstream, which keeps one prompt cache per `cache_salt` (as gray-lane-rewrites-v5 does for a native
+ * Chat request). The translation rebuilds the body from its own model, so a client's `cache_salt` never reaches the
+ * translated body and the op is always an insert. The entry signs v10 only on a route to an attested upstream, always,
+ * whatever the body holds; {@link translationPolicyForRequest} never picks it. A verifier accepts v10 only with every
+ * attempt verified on such an upstream and exactly one salt op; requests to a provider's own API keep v2 to v9.
+ */
+export const GRAY_LANE_TRANSLATION_V10: LaneRewritePolicy = validateRewritePolicy({ id: "gray-lane-translation-v10", version: 10, protocols: TRANSLATED_BODY_RULES_V10 });
+export const GRAY_LANE_TRANSLATION_V10_ID = "gray-lane-translation-v10" as const;
+if (GRAY_LANE_TRANSLATION_V10.id !== GRAY_LANE_TRANSLATION_V10_ID) throw new Error("gray-lane-translation-v10's id");
 
 /**
  * Default translation policy the entry signs for requests using none of the v3, v4 or v5 additions
@@ -297,6 +322,7 @@ const TRANSLATIONS: Readonly<Record<TranslationPolicyId, Translation>> = {
   "gray-lane-translation-v7": { policy: GRAY_LANE_TRANSLATION_V7, geminiPath: geminiPathOf, translate: translateRequestV7, applyOutputCap },
   "gray-lane-translation-v8": { policy: GRAY_LANE_TRANSLATION_V8, geminiPath: geminiPathOf, translate: translateRequestV8, applyOutputCap },
   "gray-lane-translation-v9": { policy: GRAY_LANE_TRANSLATION_V9, geminiPath: geminiPathOf, translate: translateRequest, applyOutputCap },
+  "gray-lane-translation-v10": { policy: GRAY_LANE_TRANSLATION_V10, geminiPath: geminiPathOf, translate: translateRequest, applyOutputCap },
 };
 for (const id of TRANSLATION_POLICIES) if (TRANSLATIONS[id]?.policy.id !== id) throw new Error(`${id} has no translation`);
 

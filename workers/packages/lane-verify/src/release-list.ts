@@ -68,6 +68,12 @@
  * retired it), for at least 31 days. Relays and live attestations read `os_images` only, so retirement is as before for
  * them; `releaseListAt` adds a retired image for a time no later than its `retired_at` plus the clock margin
  * (`retirementProblem` keeps the entries).
+ *
+ * Attested upstreams stand in two top-level members, by protocol: `c8s/attest-lb/v1` in `attested_upstreams`, every other
+ * one in `attested_upstreams_v2`. The older member is closed: a reader refuses the whole list for a protocol or a member it
+ * does not know there. Readers before `attested_upstreams_v2` ignore it, so it may only add: nothing that restricts what they
+ * accept goes there. In it, a protocol or a member this reader does not know leaves the list standing and that one anchor
+ * `unsupported`: it verifies nothing, and nothing is sent to its hosts. A wrong value of a known member refuses the list.
  */
 import { bytesToLowerHex, ed25519PublicKey, ed25519Sign, ed25519Verify, jcsBytes, jcsText, lowerHexBytes, sha256BareHex, utf8Bytes } from "@gray/attest";
 import { get, isObject, parseSerde, parseStrict, type Json, type JsonObject } from "@gray/json";
@@ -163,8 +169,26 @@ export interface AttestedUpstreamTaImage {
   readonly launch_file_digest?: string;
 }
 
-/** One signed attested-upstream trust anchor carried under top-level `attested_upstreams`, by `protocol`. */
-export type AttestedUpstreamAnchor = C8sUpstreamAnchor | FidesUpstreamAnchor;
+/** The top-level member for the anchors of every protocol but `c8s/attest-lb/v1`. */
+export const ATTESTED_UPSTREAMS_V2 = "attested_upstreams_v2";
+
+/** One signed attested-upstream trust anchor, by `protocol`, of `attested_upstreams` or `attested_upstreams_v2`. */
+export type AttestedUpstreamAnchor = C8sUpstreamAnchor | FidesUpstreamAnchor | UnsupportedUpstreamAnchor;
+
+/**
+ * An `attested_upstreams_v2` entry with a protocol or a member this reader does not know. Its own `protocol` is no listed
+ * one, so nothing that looks for a protocol's anchors takes it.
+ */
+export interface UnsupportedUpstreamAnchor {
+  readonly protocol: "unsupported";
+  /** The entry's `protocol`. */
+  readonly listed_protocol: string;
+  /** What is not known: `protocol`, or the path of a member inside the entry. */
+  readonly unsupported: string;
+  readonly id: string;
+  readonly trusted_hosts: readonly string[];
+  readonly retire_after?: bigint | null;
+}
 
 /** An `attested_upstreams` entry whose `protocol` is `c8s/attest-lb/v1`. */
 export interface C8sUpstreamAnchor {
@@ -254,7 +278,7 @@ export interface ReleaseList {
   readonly composeHashes: readonly string[];
   readonly osImageHashes: readonly string[];
   readonly osImageMeasurements: Readonly<Record<string, QuoteMeasurements>>;
-  /** Signed attested-upstream anchors (`attested_upstreams`; always empty when absent from the list). */
+  /** Signed attested-upstream anchors (`attested_upstreams`, then `attested_upstreams_v2`; empty when the list has neither). */
   readonly attestedUpstreams: readonly AttestedUpstreamAnchor[];
 }
 
@@ -283,7 +307,7 @@ export function parseReleaseList(value: Json): ParseReleaseListResult {
   const seenImages = new Set<string>();
   const osImages = parseOsImages(get(value, "os_images"), problems, seenImages);
   const retiredOsImages = parseRetiredOsImages(get(value, "retired_os_images"), problems, seenImages);
-  const attestedUpstreams = parseAttestedUpstreams(get(value, "attested_upstreams"), problems);
+  const attestedUpstreams = parseAttestedUpstreams(get(value, "attested_upstreams"), get(value, ATTESTED_UPSTREAMS_V2), problems);
   if (releases.length === 0) problems.push({ path: "releases", message: "the release list has no compose hashes" });
   if (problems.length > 0) return { ok: false, problems };
 
@@ -684,11 +708,15 @@ function parseRetireAfter(value: Json | undefined, path: string, problems: Relea
   return undefined;
 }
 
-/** The members only a `fides-cvm/v1` anchor has. What it returns is used only when `problems` did not grow. */
+/**
+ * The members only a `fides-cvm/v1` anchor has. What it returns is used only when `problems` did not grow. A member of a
+ * model build that is not known goes to `unknown`, as its path inside the entry.
+ */
 function parseFidesMembers(
   item: JsonObject,
   path: string,
   problems: ReleaseListProblem[],
+  unknown: string[],
 ): Pick<FidesUpstreamAnchor, "owner_keys" | "min_allowlist_version" | "expected_weights"> {
   const ownerKeys: string[] = [];
   const keys = get(item, "owner_keys");
@@ -719,16 +747,20 @@ function parseFidesMembers(
   } else {
     builds.forEach((build, i) => {
       const at = `${path}.expected_weights[${i}]`;
-      if (!isObject(build) || Object.keys(build).some((key) => !FIDES_WEIGHTS_KEYS.has(key))) {
+      if (!isObject(build)) {
         problems.push({ path: at, message: "expected an object of model, revision and manifest_sha256" });
         return;
       }
+      const extra = Object.keys(build).filter((key) => !FIDES_WEIGHTS_KEYS.has(key));
+      unknown.push(...extra.map((key) => `expected_weights[${i}].${key}`));
       const model = get(build, "model");
       const revision = get(build, "revision");
       const manifest = get(build, "manifest_sha256");
       if (typeof model !== "string" || !VISIBLE_NAME.test(model)) problems.push({ path: `${at}.model`, message: "not a model name" });
       else if (typeof revision !== "string" || !VISIBLE_NAME.test(revision)) problems.push({ path: `${at}.revision`, message: "not a revision" });
       else if (typeof manifest !== "string" || !HASH_HEX.test(manifest)) problems.push({ path: `${at}.manifest_sha256`, message: "not 32 bytes as 64 lower-case hex characters" });
+      // A build with a member that is not known is compared with none: the member may be the difference.
+      else if (extra.length > 0) return;
       else if (weights.some((w) => w.model === model && w.revision === revision && w.manifest_sha256 === manifest)) problems.push({ path: at, message: "duplicate model build" });
       else weights.push({ model, revision, manifest_sha256: manifest });
     });
@@ -746,37 +778,49 @@ function isSshPublicKeyLine(line: string): boolean {
   }
 }
 
-function parseAttestedUpstreams(value: Json | undefined, problems: ReleaseListProblem[]): AttestedUpstreamAnchor[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value)) {
-    problems.push({ path: "attested_upstreams", message: "attested_upstreams is not an array" });
-    return [];
-  }
-  if (value.length > ATTESTED_UPSTREAM_MAX_COUNT) {
-    problems.push({ path: "attested_upstreams", message: `attested_upstreams exceeds maximum of ${ATTESTED_UPSTREAM_MAX_COUNT} entries` });
-    return [];
+function parseAttestedUpstreams(v1: Json | undefined, v2: Json | undefined, problems: ReleaseListProblem[]): AttestedUpstreamAnchor[] {
+  const entries: { readonly item: Json; readonly path: string; readonly closed: boolean }[] = [];
+  for (const [member, value] of [["attested_upstreams", v1], [ATTESTED_UPSTREAMS_V2, v2]] as const) {
+    if (value === undefined) continue;
+    if (!Array.isArray(value)) {
+      problems.push({ path: member, message: `${member} is not an array` });
+      return [];
+    }
+    if (entries.length + value.length > ATTESTED_UPSTREAM_MAX_COUNT) {
+      problems.push({ path: member, message: `${member} exceeds maximum of ${ATTESTED_UPSTREAM_MAX_COUNT} entries` });
+      return [];
+    }
+    value.forEach((item, index) => entries.push({ item, path: `${member}[${index}]`, closed: member === "attested_upstreams" }));
   }
   const seenIds = new Set<string>();
   const seenGenesises = new Set<string>();
+  const closedHosts = new Set<string>();
+  const openHosts = new Set<string>();
   const out: AttestedUpstreamAnchor[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    const path = `attested_upstreams[${index}]`;
-    const item = value[index];
+  for (const { item, path, closed } of entries) {
     if (!isObject(item)) {
       problems.push({ path, message: "not an object" });
       continue;
     }
     const before = problems.length;
     const protocol = get(item, "protocol");
+    const c8s = protocol === C8S_ATTEST_LB_VERSION;
     const fides = protocol === FIDES_CVM_PROTOCOL;
+    const unknown: string[] = [];
+    if (closed && !c8s) {
+      problems.push({ path: `${path}.protocol`, message: `expected ${C8S_ATTEST_LB_VERSION}${fides ? `; ${FIDES_CVM_PROTOCOL} belongs in ${ATTESTED_UPSTREAMS_V2}` : ""}` });
+    } else if (!closed && c8s) {
+      problems.push({ path: `${path}.protocol`, message: `${C8S_ATTEST_LB_VERSION} belongs in attested_upstreams` });
+    } else if (typeof protocol !== "string" || !VISIBLE_NAME.test(protocol)) {
+      problems.push({ path: `${path}.protocol`, message: "not a protocol name" });
+    } else if (!c8s && !fides) {
+      unknown.push("protocol");
+    }
     const members = fides ? FIDES_UPSTREAM_KEYS : ATTESTED_UPSTREAM_KEYS;
     for (const key of Object.keys(item)) {
-      if (!members.has(key)) {
-        problems.push({ path: `${path}.${key}`, message: `unexpected member "${key}"` });
-      }
-    }
-    if (!fides && protocol !== C8S_ATTEST_LB_VERSION) {
-      problems.push({ path: `${path}.protocol`, message: `expected ${C8S_ATTEST_LB_VERSION} or ${FIDES_CVM_PROTOCOL}` });
+      if (members.has(key) || unknown[0] === "protocol") continue;
+      if (closed) problems.push({ path: `${path}.${key}`, message: `unexpected member "${key}"` });
+      else unknown.push(key);
     }
     const id = get(item, "id");
     if (typeof id !== "string" || !ATTESTED_UPSTREAM_ID.test(id)) {
@@ -787,17 +831,18 @@ function parseAttestedUpstreams(value: Json | undefined, problems: ReleaseListPr
       seenIds.add(id);
     }
     const trustedHosts = parseTrustedHosts(get(item, "trusted_hosts"), `${path}.trusted_hosts`, problems);
+    // Two anchors of `attested_upstreams` with one host read as before: the entry gives the host to neither.
+    const taken = trustedHosts.find((host) => openHosts.has(host) || (!closed && closedHosts.has(host)));
+    if (taken !== undefined) problems.push({ path: `${path}.trusted_hosts`, message: `another anchor names host "${taken}"` });
+    for (const host of trustedHosts) (closed ? closedHosts : openHosts).add(host);
     const retireAfter = parseRetireAfter(get(item, "retire_after"), `${path}.retire_after`, problems);
-    if (fides) {
-      const rest = parseFidesMembers(item, path, problems);
+    if (!closed) {
+      const rest = fides ? parseFidesMembers(item, path, problems, unknown) : null;
       if (problems.length === before) {
-        out.push({
-          protocol: FIDES_CVM_PROTOCOL,
-          id: id as string,
-          trusted_hosts: trustedHosts,
-          ...rest,
-          ...(retireAfter !== undefined ? { retire_after: retireAfter } : {}),
-        });
+        const common = { id: id as string, trusted_hosts: trustedHosts, ...(retireAfter !== undefined ? { retire_after: retireAfter } : {}) };
+        out.push(rest === null || unknown.length > 0
+          ? { protocol: "unsupported", listed_protocol: protocol as string, unsupported: unknown[0]!, ...common }
+          : { protocol: FIDES_CVM_PROTOCOL, ...common, ...rest });
       }
       continue;
     }

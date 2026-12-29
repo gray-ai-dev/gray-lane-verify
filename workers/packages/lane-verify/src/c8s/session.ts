@@ -69,6 +69,7 @@ export const ATTESTED_UPSTREAM_VERIFY_ERROR_CODES = [
   "served_before_session_window",
   "served_after_session_window",
   "anchor_missing_from_list",
+  "anchor_unsupported",
   "anchor_retired_before_served_at",
   "provider_cluster_mismatch",
   "anchor_set_digest_mismatch",
@@ -663,6 +664,10 @@ function verifyFidesUpstreamSession(
   const anchor = input.attestedUpstreams.find(
     (entry): entry is FidesUpstreamAnchor => entry.protocol === FIDES_CVM_PROTOCOL && entry.id === doc.anchor_id,
   );
+  const unsupported = input.attestedUpstreams.find((entry) => entry.protocol === "unsupported" && entry.id === doc.anchor_id);
+  if (unsupported !== undefined) {
+    return { ok: false, code: "anchor_unsupported", detail: `this verifier version cannot check anchor "${doc.anchor_id}" in the release list (it does not indicate an altered answer); update gray-lane-verify and check this receipt again` };
+  }
   if (anchor === undefined) {
     return { ok: false, code: "anchor_missing_from_list", detail: `no fides-cvm/v1 anchor in the release list has id "${doc.anchor_id}"` };
   }

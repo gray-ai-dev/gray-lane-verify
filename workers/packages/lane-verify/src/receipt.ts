@@ -183,8 +183,10 @@ import {
   GRAY_LANE_REWRITES_V3_ID,
   GRAY_LANE_REWRITES_V4_ID,
   GRAY_LANE_REWRITES_V5_ID,
+  GRAY_LANE_TRANSLATION_V10_ID,
   HEADER_DROPPED,
   StackEventDigester,
+  TRANSLATED_CACHE_SALT_PATH,
   dialectEncoder,
   formBodyBoundary,
   isLaneProtocol,
@@ -820,6 +822,8 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
     options,
     checks,
   });
+  const unmet = requiredUpstreamUnmet(document.event_log);
+  if (unmet !== null) checks.push(unmet);
   // A fides session whose machine this verifier could not check again from the entry's evidence leaves the answer PARTIAL:
   // its line says so in its field, whatever its words.
   state.partialReason = mergePartialReason(state.partialReason, partialReasonOfChecks(checks));
@@ -843,7 +847,7 @@ export async function verifyResponseReceipt(receipt: Json, options: VerifyRespon
   if (translatedAt >= 0) {
     checks.push(pass("protocol", state.protocol));
     if (options.expectedRelayImage !== undefined) checks.push(relayImageCheck(document.relay_image, options.expectedRelayImage));
-    translationChecks({ document, at: translatedAt, protocol: state.protocol, forwardedHash: state.forwardedBodyHash, continuationExpanded, options, checks, state });
+    translationChecks({ document, at: translatedAt, protocol: state.protocol, forwardedHash: state.forwardedBodyHash, continuationExpanded, options, checks, state, attested: state.attestedUpstreams });
     return result();
   }
   // A request the entry sent in its endpoint's own dialect (an Amazon Bedrock Converse body). The event-log check held
@@ -1307,7 +1311,9 @@ function dialectChecks(input: {
  * - `request_modified`: the ops before the event are gray-lane-rewrites-v1's, the ones after it the translation's own;
  * - `routing_preference`, when an op before it removed the customer's `provider`;
  * - `translation_route`: every attempt went to a provider's own API (`provider_api_not_tee`), the only route Gray
- *   translates for;
+ *   translates for under v1 to v9; under gray-lane-translation-v10 instead, every attempt's upstream is an attested
+ *   `fides-cvm/v1` machine whose check passed above, the translation is onto Chat, and Gray wrote exactly one
+ *   `cache_salt` (one `insert_member /cache_salt` after the event); see {@link attestedTranslationRoute};
  * - `forwarded_body_hash`: SHA-256 of `replayTranslated` over the received bytes is `request.forwarded.body_hash`;
  * - `translation_dropped`: the event lists every name the replay drops, and beside them only client headers
  *   (`HEADER_DROPPED`), which the receipt does not carry.
@@ -1321,6 +1327,8 @@ function translationChecks(input: {
   readonly options: VerifyResponseReceiptOptions;
   readonly checks: ReceiptCheck[];
   readonly state: { translation: ReceiptTranslation | null; modified: RequestModifiedEvent[] };
+  /** The attested upstreams whose checks passed (empty when one failed): `verifyAttestedUpstreamsInReceipt`'s answer. */
+  readonly attested: readonly VerifiedAttestedUpstream[];
 }): void {
   const { document, at, protocol, options, checks } = input;
   const events = document.event_log;
@@ -1369,7 +1377,9 @@ function translationChecks(input: {
 
   const upstreams = findEvents(events, EVENT_UPSTREAM_VERIFIED);
   const elsewhere = upstreams.find((upstream) => get(upstream, "reason") !== PROVIDER_API_NOT_TEE);
-  if (upstreams.length === 0) {
+  if (event.declared_in === GRAY_LANE_TRANSLATION_V10_ID) {
+    checks.push(attestedTranslationRoute(to, after, upstreams, input.attested));
+  } else if (upstreams.length === 0) {
     checks.push(fail("translation_route", "the receipt records no upstream.verified, so no provider's API: Gray translates for a provider's own API only"));
   } else if (elsewhere !== undefined) {
     const reason = get(elsewhere, "reason");
@@ -1438,6 +1448,63 @@ function translationChecks(input: {
     const body = replay.dropped.length === 0 ? "the translated body carries every field of yours" : `the replay drops ${replay.dropped.join(", ")}`;
     checks.push(pass("translation_dropped", `${body}${headers.length === 0 ? "" : `; ${headers.join(", ")}: a client header Gray did not forward, which the receipt cannot show`}`));
   }
+}
+
+/**
+ * `translation_route` under gray-lane-translation-v10, which Gray signs on a route to an attested upstream alone: the
+ * translation is onto Chat; Gray's ops after it write exactly one `cache_salt`, by `insert_member` (the policy holds it
+ * to 22 bytes, the replay to the forwarded bytes); and every attempt's `upstream.verified` is `result: "verified"`,
+ * `required: true` (the request asked for an attested upstream and could go nowhere else), on a `fides-cvm/v1` machine
+ * whose check passed (`attested`). A provider's own API, a failed or missing check, or a `c8s-session/1` upstream
+ * fails. A receipt lists the attempt whose answer was delivered. An earlier attempt that failed (an error or a broken
+ * connection) is not listed; its request can only have reached a machine that was pinned when it was sent.
+ */
+function attestedTranslationRoute(
+  to: string,
+  after: readonly RequestModifiedEvent[],
+  upstreams: readonly Json[],
+  attested: readonly VerifiedAttestedUpstream[],
+): ReceiptCheck {
+  const v10 = GRAY_LANE_TRANSLATION_V10_ID;
+  if (to !== "open_ai_chat") return fail("translation_route", `${v10} translates onto Chat alone, but this receipt translated onto ${to}`);
+  const salts = after.filter((op) => op.path === TRANSLATED_CACHE_SALT_PATH);
+  if (salts.length !== 1 || salts[0]!.op !== "insert_member") {
+    return fail("translation_route", `${v10} writes exactly one cache_salt by insert_member after the translation; this receipt declares ${salts.length === 0 ? "none" : salts.map((op) => op.op).join(", ")}`);
+  }
+  if (upstreams.length === 0) return fail("translation_route", `the receipt records no upstream.verified: ${v10} is signed for an attested upstream only`);
+  const unverified = upstreams.find((upstream) => get(upstream, "result") !== "verified");
+  if (unverified !== undefined) {
+    const reason = get(unverified, "reason");
+    return fail("translation_route", `${v10} is signed for an attested upstream only, but an attempt's upstream.verified is not verified (reason ${typeof reason === "string" ? cleanToken(reason) : "(none)"})`);
+  }
+  const optional = upstreams.find((upstream) => get(upstream, "required") !== true);
+  if (optional !== undefined) return fail("translation_route", `${v10} is signed for a request that requires an attested upstream, but an attempt's upstream.verified has required ${JSON.stringify(get(optional, "required") ?? null)}`);
+  if (attested.length !== upstreams.length) return fail("translation_route", `${v10} is signed for an attested upstream only, and not every attempt's upstream check passed (see attested_upstream)`);
+  const other = attested.find((upstream) => upstream.protocol !== FIDES_CVM_PROTOCOL);
+  if (other !== undefined) return fail("translation_route", `${v10} is signed for a ${FIDES_CVM_PROTOCOL} upstream only, but an attempt went to ${cleanToken(other.protocol)} anchor ${cleanToken(other.anchorId)}`);
+  const anchors = [...new Set(attested.map((upstream) => upstream.anchorId))].map(cleanToken).join(", ");
+  return pass("translation_route", `every attempt went to an attested ${FIDES_CVM_PROTOCOL} upstream (anchor ${anchors}), the only route Gray signs ${v10} for; Gray wrote one cache_salt`);
+}
+
+/**
+ * `upstream_required`: a receipt that carries `request.forwarded` and an `upstream.verified` with `required: true` whose
+ * result is not `verified` fails, whatever its API, translation, reason or session: the request required a confidential
+ * machine and the receipt ties it to none, and the same log would come from an entry that served an answer from a machine
+ * it had not verified (ruled 2026-12-29). A refusal without `request.forwarded` and a check with `required: false` keep
+ * what they read; null when nothing of the kind is in the log.
+ */
+function requiredUpstreamUnmet(events: readonly Json[]): ReceiptCheck | null {
+  if (findEvent(events, EVENT_REQUEST_FORWARDED) === undefined) return null;
+  const unmet = findEvents(events, EVENT_UPSTREAM_VERIFIED).filter((event) => get(event, "required") === true && get(event, "result") !== "verified");
+  if (unmet.length === 0) return null;
+  const reasons = [...new Set(unmet.map((event) => {
+    const reason = get(event, "reason");
+    return typeof reason === "string" ? cleanToken(reason) : "none given";
+  }))].join(", ");
+  return fail(
+    "upstream_required",
+    `the request required a confidential machine, and the entry could not tie it to a verified one (reason ${reasons}). If the request ended in an error, no answer came from a verified machine; if you received an answer, do not trust it as confidential.`,
+  );
 }
 
 /** Domain tag of `relay_stack.changes_overflow.changes_sha256` (matches `deploy/tee/egress/stack_changes.go`). */
