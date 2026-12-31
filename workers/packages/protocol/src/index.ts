@@ -45,6 +45,7 @@ export {
   responsesArgumentSite,
   responsesCompleteCall,
 } from "./stream.ts";
+export { statedTools, toolRunner, toolType } from "./tool-runner.ts";
 export { geminiBlockFinish, mapFinish } from "./finish.ts";
 export { GeminiRefusal, geminiBlockReason, isGeminiRefusal } from "./refusal.ts";
 export { AnswerEnd, type AnswerEndFailure, type AnswerEndReason, GEMINI_ACCOUNT_LIMITED, UNFINISHED_EMPTY, unfinished } from "./answer-end.ts";
@@ -231,6 +232,7 @@ export {
   hasTranslationV7Features,
   hasTranslationV8Features,
   hasTranslationV9Features,
+  holdsRemoteImage,
   scrubNative,
   toolCallIdInner,
   translateRequest,
@@ -305,6 +307,20 @@ export {
   isOutputCheck,
   isToolCallCheck,
 } from "./answer-checks.ts";
+export {
+  USAGE_COUNTER_NAMES,
+  USAGE_REFUSAL_COUNTERS_MAX,
+  USAGE_REFUSAL_KINDS,
+  classifyUsageRefusal,
+  isUsageCounterName,
+  isUsageRefusalKind,
+  normalizeUsageRefusal,
+  usageRefusalCountersKey,
+  withUsageRefusal,
+  type UsageCounterName,
+  type UsageRefusal,
+  type UsageRefusalKind,
+} from "./usage-refusal.ts";
 export { TRANSLATED_BODY_MAX_BYTES } from "./translate/limits.ts";
 export {
   TRANSLATION_PROTOCOLS,

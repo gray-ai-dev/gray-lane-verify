@@ -17,6 +17,8 @@ import { readLaneOrigin } from "../lane-origin.ts";
 export interface KnownEntry {
   /** The entry's shared origin, the one customers send requests to. */
   readonly origin: string;
+  /** The environment a key grant in its list must name; without it the reader takes a grant of any. */
+  readonly environment?: string;
   /** The signed list of the entry's own releases (`attest <origin>`, the outer receipt's keyset). */
   readonly releaseList: string;
   /** The signed list of the releases a provider's confidential VM may run (`attest --via`, `/peers/<n>`). */
@@ -32,6 +34,7 @@ export const DEFAULT_ORIGIN = "https://api.gray.ai";
 export const KNOWN_ENTRIES: readonly KnownEntry[] = [
   {
     origin: "https://api.gray.ai",
+    environment: "production",
     releaseList: "https://releases.gray.ai/lane/release-list.json",
     stackList: "https://releases.gray.ai/lane/stack/release-list.json",
     releaseKey: "4bdaf71a698e68ef2bb09a15ec7047aacad2882a14c12bae50b992a8c86694cc",
@@ -39,6 +42,7 @@ export const KNOWN_ENTRIES: readonly KnownEntry[] = [
   },
   {
     origin: "https://lane.usefallback.com",
+    environment: "production",
     releaseList: "https://releases.usefallback.com/lane/release-list.json",
     stackList: "https://releases.usefallback.com/lane/stack/release-list.json",
     releaseKey: "4bdaf71a698e68ef2bb09a15ec7047aacad2882a14c12bae50b992a8c86694cc",

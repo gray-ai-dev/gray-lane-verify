@@ -332,6 +332,16 @@ export function checkRequest(from: Protocol, body: Json, pathModel: string | und
   if (hasTranslationV8Features(from, body)) refuseWithoutUserTurn(request);
 }
 
+/**
+ * Whether a request `checkRequest` accepts holds an image by link, in a message, a tool's result or an instruction. The
+ * decoded form carries every image the decoders accept, and they refuse files and audio, so no other link is fetched.
+ */
+export function holdsRemoteImage(from: Protocol, body: Json, pathModel: string | undefined): boolean {
+  return decodeRequest(from, body, pathModel).turns.some((turn) =>
+    turn.parts.some((part) => (part.kind === "image" && part.image.kind === "url") || (part.kind === "result" && part.result.content.some((c) => c.kind === "image" && c.image.kind === "url"))),
+  );
+}
+
 /** Translates a complete upstream response body into the client protocol. */
 export function translateResponse(upstream: Protocol, client: Protocol, body: Json, ctx: ResponseContext): JsonObject {
   return renderResponse(client, upstream, decodeResponse(upstream, body, ctx), ctx);

@@ -205,16 +205,17 @@ import { parseAttestationReportText, RECEIPT_ARRIVAL_GRAY_API, sha256BareHex, ut
 import { get, isObject, parseStrict, toJsonString, type Json, type JsonObject } from "@gray/json";
 import { isRewriteApi } from "@gray/lane";
 import type { AttestationVerification, QuoteVerifier, VerifyCheck } from "../attestation.ts";
-import { ATTESTED_SESSION_VERSION, SESSION_ID_PATTERN, type VerifiedAttestedUpstream, type VerifiedC8sUpstream, type VerifiedFidesUpstream } from "../c8s/session.ts";
+import { ATTESTED_SESSION_VERSION, SESSION_ID_PATTERN, earlierAnchorText, type VerifiedAttestedUpstream, type VerifiedC8sUpstream, type VerifiedFidesUpstream } from "../c8s/session.ts";
 import { FIDES_SESSION_VERSION } from "../fides/session.ts";
 import { LANE_ORIGIN_HEADER, readLaneOrigin } from "../lane-origin.ts";
 import { isPriceGuardOnlyUnsupported, mergePartialReason, verifyResponseReceiptText, type PartialReason, type ReceiptCheck, type ReceiptProtocol, type StackReceiptSummary, type TemplateText } from "../receipt.ts";
 import type { PeerReleaseList } from "../peer.ts";
 import { peerNumbersToFetch, type PeerReceiptsVerification } from "../peer-receipt.ts";
 import { isStackRelayImage, STACK_RELAY_ID_PATTERN, type StackBootResult } from "../stack-boot.ts";
-import { MAX_RELEASE_LIST_BYTES, readReleaseListText, releaseEntryForCompose, releaseRequiresStackTransparency, type ReleaseList } from "../release-list.ts";
+import { MAX_RELEASE_LIST_BYTES, isUncheckedReleaseList, readReleaseListText, releaseEntryForCompose, releaseRequiresStackTransparency, type ReleaseList } from "../release-list.ts";
 import type { StoredCollateral } from "../stored-attestation.ts";
 import { releaseFreshnessLocation } from "../release-freshness.ts";
+import { defaultStateDirectory, entryListName, readListMemory, writeListMemory } from "./list-memory.ts";
 import {
   DEFAULT_WAIT_S,
   EXIT_EXPIRED,
@@ -304,6 +305,15 @@ const FLAG_ALIASES: ReadonlyMap<string, string> = new Map([
   ["relay-key", "provider-key"],
 ]);
 
+/** The entry's own list could not be taken for a reason of time or a missing document: nothing was checked. */
+class ListUncheckedError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
 class UsageError extends Error {
   override readonly name = "UsageError";
 }
@@ -381,6 +391,12 @@ async function run(argv: readonly string[]): Promise<number> {
     err(`gray-lane-verify: unknown command ${JSON.stringify(args.command)}\n${usage()}`);
     return 2;
   } catch (error) {
+    if (error instanceof ListUncheckedError) {
+      out(`release_list: ${error.message}\n`);
+      out(`Nothing was checked, and no API key was sent.\nVERDICT: ${UNVERIFIED_VERDICT}\n`);
+      out(`${toJsonString({ command: args.command, ok: false, verdict: UNVERIFIED_VERDICT, release_list: { error: error.code }, api_key_sent: false })}\n`);
+      return EXIT_UNVERIFIED;
+    }
     if (error instanceof UsageError) {
       err(`gray-lane-verify: ${error.message}\n`);
       return 2;
@@ -551,7 +567,10 @@ function usage(): string {
     "            checked by the entry, not by this verifier (upstream_checked_by_entry),",
     "            6 (attest, receipt, check) UNVERIFIED: Intel PCS/PCCS collateral was unreachable",
     "            and no non-collateral check failed (machine JSON carries collateral_unreachable: true;",
-    "            GRAY_API_KEY is never sent to an unattested origin),",
+    "            GRAY_API_KEY is never sent to an unattested origin), or (attest, check) Gray's",
+    "            built-in release list cannot be trusted right now: it is older than one accepted",
+    "            before, signed with an inactive key, or missing a current freshness record (try again",
+    "            later),",
     "            7 (receipt, check) UNSUPPORTED: the receipt's signature and keyset digest verified,",
     "            no other check failed, and the receipt uses a receipt version, translation policy,",
     "            rewrite policy, refusal code, price_guard reason, or event kind this version of",
@@ -622,7 +641,7 @@ async function attestCommand(given: ParsedArgs): Promise<number> {
   const nonce = parseNonce(args.flags.get("nonce") ?? randomBytes(32).toString("hex"));
   const ca = args.flags.has("ca") ? readText(args.flags.get("ca") as string, "CA certificate") : undefined;
   const nowSecs = args.flags.has("now") ? parseUnixSeconds(args.flags.get("now") as string) : nowSeconds();
-  const pinned = pins.allowPath === null || pins.releaseKey === null ? null : await loadReleaseList(pins.allowPath, pins.releaseKey, nowSecs, { ...pins, freshnessOptional: defaults.entry !== null });
+  const pinned = pins.allowPath === null || pins.releaseKey === null ? null : await loadReleaseList(pins.allowPath, pins.releaseKey, nowSecs, { ...pins, freshnessOptional: defaults.entry !== null, entryList: defaults.list === "entry" ? defaults.entry : null, remember: !args.flags.has("now") });
   const release = pinned?.list ?? null;
   const quoteVerifier = await loadQuoteVerifier(args, nowSecs, ca);
   let fetched: FetchedReport;
@@ -903,20 +922,34 @@ async function loadReleaseList(
   freshness: Pick<PinFlags, "freshnessPath" | "freshnessKey"> & {
     /** The built-in document of a known entry: one that cannot be fetched is absent (the list's own day), not an error. */
     readonly freshnessOptional?: boolean;
+    /** The built-in entry whose own list this is: it may be signed under a key grant. A list given with --allow may not. */
+    readonly entryList?: KnownEntry | null;
+    /** Compare with, and keep, the newest list accepted before; off under --now, which asks about another time. */
+    readonly remember?: boolean;
   },
 ): Promise<PinnedList> {
-  const text = await readSource(path, "release list");
-  const document = freshness.freshnessPath === null
-    ? null
-    : freshness.freshnessOptional === true
-      ? await readSource(freshness.freshnessPath, "freshness document").catch(() => null)
-      : await readSource(freshness.freshnessPath, "freshness document");
-  const read = await readReleaseListText(text, {
-    now: nowSecs,
-    publicKey,
-    ...(freshness.freshnessKey === null ? {} : { freshness: { publicKey: freshness.freshnessKey, text: document } }),
-  });
+  const entry = freshness.entryList ?? null;
+  const stateDir = entry === null || freshness.remember !== true ? null : defaultStateDirectory();
+  const readOnce = async () => {
+    const text = await readSource(path, "release list");
+    const document = freshness.freshnessPath === null
+      ? null
+      : freshness.freshnessOptional === true
+        ? await readSource(freshness.freshnessPath, "freshness document").catch(() => null)
+        : await readSource(freshness.freshnessPath, "freshness document");
+    return readReleaseListText(text, {
+      now: nowSecs,
+      publicKey,
+      ...(freshness.freshnessKey === null ? {} : { freshness: { publicKey: freshness.freshnessKey, text: document } }),
+      ...(entry === null ? {} : { grants: { environment: entry.environment ?? null } }),
+      ...(entry === null || stateDir === null ? {} : { remembered: readListMemory(stateDir, entryListName(entry)) }),
+    });
+  };
+  let read = await readOnce();
+  // The list may have been published between the two fetches.
+  if (!read.ok && read.code === "grant_needs_freshness") read = await readOnce();
   if (!read.ok) {
+    if (isUncheckedReleaseList(read.code)) throw new ListUncheckedError(read.code, `${read.code}: ${read.message}`);
     const hint = read.staleness === "list_stale" ? "; a list older than a day needs --allow-freshness <its .freshness.json> --freshness-key <64 hex>" : "";
     const detail = read.code === "missing_key"
       ? "the list is signed; pass --release-key <64 hex> (Gray's release-signing public key)"
@@ -935,15 +968,17 @@ async function loadReleaseList(
       throw new UsageError(`invalid release list ${path}: os_images[${index}] has no mrtd/rtmr0/rtmr1/rtmr2; an OS image pinned by --allow needs its measurements (D20)`);
     }
   }
+  if (entry !== null && stateDir !== null && read.memory !== null) writeListMemory(stateDir, entryListName(entry), read.memory);
   const by = read.currentBy === "freshness" ? `the freshness document issued ${String(read.freshness?.issuedAt)}` : "its own issued_at";
   const state = read.freshness === null || read.freshness.state === "ok" || read.freshness.state === "not_configured" ? "" : `; freshness document ${read.freshness.state}`;
-  const line = `release_list issued_at ${String(read.issuedAt)}, expires_at ${read.expiresAt === null ? "none" : String(read.expiresAt)}, current until ${String(read.currentUntil)} by ${by}${state}`;
+  const line = `release_list issued_at ${String(read.issuedAt)}, expires_at ${read.expiresAt === null ? "none" : String(read.expiresAt)}, current until ${String(read.currentUntil)} by ${by}${state}${read.grant === null ? "" : `; signed by key ${read.grant.publicKey} under key grant ${String(read.grant.number)} for ${read.grant.environment}, until ${String(read.grant.expiresAt)}`}`;
   const machine: JsonObject = {
     issued_at: read.issuedAt,
     expires_at: read.expiresAt,
     current_until: read.currentUntil,
     current_by: read.currentBy,
     freshness: read.freshness?.state ?? null,
+    ...(read.grant === null ? {} : { signed_by: "granted", key_grant: { number: read.grant.number, environment: read.grant.environment, public_key: read.grant.publicKey, expires_at: read.grant.expiresAt } }),
   };
   return { list: read.list, currentUntil: read.currentUntil, line, machine };
 }
@@ -1570,6 +1605,7 @@ function printAttestedUpstreams(upstreams: readonly VerifiedAttestedUpstream[]):
     out(
       `attested_upstream: cluster=${safeToken(upstream.providerCluster)} anchor=${safeToken(upstream.anchorId)} model=${transcriptText(upstream.modelId)} seq=${String(upstream.logSeq)} session=${safeToken(upstream.sessionId)}${scopePart}\n`,
     );
+    if (upstream.earlierAnchor !== undefined) out(`  ${earlierAnchorText(upstream.earlierAnchor)}\n`);
   }
 }
 
@@ -1616,6 +1652,16 @@ function attestedUpstreamsMachine(upstreams: readonly VerifiedC8sUpstream[]): Js
     not_before_ms: BigInt(upstream.notBeforeMs),
     not_after_ms: BigInt(upstream.notAfterMs),
     ...(upstream.cacheScopeSha256 === undefined ? {} : { cache_scope_sha256: safeToken(upstream.cacheScopeSha256) }),
+    ...(upstream.earlierAnchor === undefined
+      ? {}
+      : {
+          earlier_anchor: {
+            operator_keys: BigInt(upstream.earlierAnchor.operatorKeys),
+            operator_keys_listed: BigInt(upstream.earlierAnchor.operatorKeysListed),
+            ta_images: BigInt(upstream.earlierAnchor.taImages),
+            ta_images_listed: BigInt(upstream.earlierAnchor.taImagesListed),
+          },
+        }),
   })) as unknown as Json;
 }
 
@@ -1881,6 +1927,8 @@ interface EntryDefaults {
   readonly args: ParsedArgs;
   /** The known entry whose list and keys were filled in, or null when none was. */
   readonly entry: KnownEntry | null;
+  /** Which of the entry's two lists was filled in. */
+  readonly list: "entry" | "stack";
   /** The transcript line that says so, or null. */
   readonly line: string | null;
 }
@@ -1892,7 +1940,7 @@ interface EntryDefaults {
  */
 function entryDefaults(args: ParsedArgs, origin: URL, list: "entry" | "stack"): EntryDefaults {
   const entry = knownEntry(origin);
-  if (entry === null || PIN_FLAG_NAMES.some((name) => args.flags.has(name))) return { args, entry: null, line: null };
+  if (entry === null || PIN_FLAG_NAMES.some((name) => args.flags.has(name))) return { args, entry: null, list, line: null };
   const url = list === "entry" ? entry.releaseList : entry.stackList;
   const flags = new Map(args.flags);
   const spelled = new Map(args.spelled);
@@ -1909,6 +1957,7 @@ function entryDefaults(args: ParsedArgs, origin: URL, list: "entry" | "stack"): 
   return {
     args: { ...args, flags, spelled },
     entry,
+    list,
     line: `release_list_source ${url}, release key ${entry.releaseKey}, freshness key ${entry.freshnessKey} (built in for ${entry.origin})`,
   };
 }
@@ -1988,7 +2037,7 @@ async function checkCommand(given: ParsedArgs): Promise<number> {
   const savedText = savedPath === null ? null : readText(savedPath, "receipt");
   const bootReport = bootReportPath === null ? null : { path: bootReportPath, text: readText(bootReportPath, "boot report") };
   const releaseKeyHex = args.flags.get("release-key") as string;
-  const pinned = await loadReleaseList(pins.allowPath, pins.releaseKey, nowSecs, { ...pins, freshnessOptional: defaults.entry !== null });
+  const pinned = await loadReleaseList(pins.allowPath, pins.releaseKey, nowSecs, { ...pins, freshnessOptional: defaults.entry !== null, entryList: defaults.list === "entry" ? defaults.entry : null, remember: !args.flags.has("now") });
   const quoteVerifier = await loadQuoteVerifier(args, nowSecs, ca);
 
   const title = `gray-lane-verify check ${receiptId ?? savedPath}\n`;
